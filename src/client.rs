@@ -8,7 +8,7 @@ use crate::cluster_client::ClusterClient;
 use crate::connection::Connection;
 use crate::frame::FrameError;
 use crate::protocol::{WireError, WireOperation};
-use crate::{ClusterConfig, Operation, Response};
+use crate::{ClientBuilder, ClusterConfig, Operation, Response};
 
 /// An error encountered while communicating with a node.
 #[derive(Debug)]
@@ -25,6 +25,25 @@ pub enum ClientError {
 
     /// A failure shared by operations in the same batch.
     Batch(Arc<ClientError>),
+}
+
+impl ClientError {
+    /// Returns whether the underlying failure was a socket timeout.
+    ///
+    /// Socket timeouts may be reported as either `TimedOut` or
+    /// `WouldBlock`, depending on the operating system.
+    pub fn is_timeout(&self) -> bool {
+        match self {
+            Self::Io(error) | Self::Frame(FrameError::Io(error)) => {
+                matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                )
+            }
+            Self::Batch(error) => error.is_timeout(),
+            _ => false,
+        }
+    }
 }
 
 impl From<io::Error> for ClientError {
@@ -67,19 +86,37 @@ pub struct Client {
 }
 
 impl Client {
+    /// Creates a builder for configuring client connections.
+    pub fn builder() -> ClientBuilder {
+        ClientBuilder::new()
+    }
+
     /// Establishes a connection to a standalone server.
     pub fn connect(address: impl ToSocketAddrs) -> Result<Self, ClientError> {
-        Ok(Self {
-            backend: Backend::Standalone(Connection::connect(address)?),
-        })
+        Self::builder().connect(address)
     }
 
     /// Creates a client for a static cluster.
     ///
     /// Connections are established when operations are submitted.
     pub fn cluster(config: ClusterConfig) -> Self {
+        Self::builder().cluster(config)
+    }
+
+    /// Establishes a standalone connection with custom settings.
+    pub(crate) fn connect_with(
+        address: impl ToSocketAddrs,
+        settings: ClientBuilder,
+    ) -> Result<Self, ClientError> {
+        Ok(Self {
+            backend: Backend::Standalone(Connection::connect(address, settings)?),
+        })
+    }
+
+    /// Creates a cluster client with custom connection settings.
+    pub(crate) fn cluster_with(config: ClusterConfig, settings: ClientBuilder) -> Self {
         Self {
-            backend: Backend::Cluster(ClusterClient::new(config)),
+            backend: Backend::Cluster(ClusterClient::new(config, settings)),
         }
     }
 
@@ -161,7 +198,9 @@ impl Client {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+    use std::sync::mpsc;
     use std::thread;
+    use std::time::Duration;
 
     use kata::{Encode, decode};
 
@@ -404,5 +443,47 @@ mod tests {
         ));
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn disconnects_after_read_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (release, wait) = mpsc::channel();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut input = Vec::new();
+
+            assert!(read_frame(&mut stream, &mut input).unwrap());
+
+            // Keep the connection open without returning a response.
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+
+        let mut client = Client::builder()
+            .read_timeout(Duration::from_millis(100))
+            .connect(address)
+            .unwrap();
+
+        let result = client.get("key");
+
+        release.send(()).unwrap();
+        server.join().unwrap();
+
+        assert!(result.unwrap_err().is_timeout());
+
+        assert!(matches!(client.get("key"), Err(ClientError::Disconnected)));
+    }
+
+    #[test]
+    fn recognizes_nested_timeout_errors() {
+        let error = ClientError::Batch(Arc::new(ClientError::Frame(FrameError::Io(
+            io::Error::from(io::ErrorKind::WouldBlock),
+        ))));
+
+        assert!(error.is_timeout());
+        assert!(!ClientError::Disconnected.is_timeout());
+        assert!(!ClientError::NotExecuted.is_timeout());
     }
 }

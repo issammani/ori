@@ -6,7 +6,7 @@ use std::collections::hash_map::Entry;
 use crate::batch;
 use crate::connection::Connection;
 use crate::protocol::WireOperation;
-use crate::{ClientError, ClusterConfig, NodeConfig, NodeId, Operation, Response};
+use crate::{ClientBuilder, ClientError, ClusterConfig, NodeConfig, NodeId, Operation, Response};
 
 /// Routes operations directly to shard owners.
 ///
@@ -15,6 +15,7 @@ use crate::{ClientError, ClusterConfig, NodeConfig, NodeId, Operation, Response}
 pub(crate) struct ClusterClient {
     cluster: ClusterConfig,
     connections: HashMap<NodeId, Connection>,
+    settings: ClientBuilder,
 }
 
 impl ClusterClient {
@@ -22,10 +23,11 @@ impl ClusterClient {
     ///
     /// No network connections are established until an
     /// operation is submitted.
-    pub(crate) fn new(cluster: ClusterConfig) -> Self {
+    pub(crate) fn new(cluster: ClusterConfig, settings: ClientBuilder) -> Self {
         Self {
             cluster,
             connections: HashMap::new(),
+            settings,
         }
     }
 
@@ -41,7 +43,7 @@ impl ClusterClient {
     ) -> Result<Response, ClientError> {
         let node = *self.cluster.route(operation.key());
 
-        connection(&mut self.connections, node)?.execute_wire(operation)
+        connection(&mut self.connections, node, self.settings)?.execute_wire(operation)
     }
 
     /// Executes operations concurrently across destination nodes.
@@ -55,7 +57,12 @@ impl ClusterClient {
         &mut self,
         operations: &[Operation],
     ) -> Vec<Result<Response, ClientError>> {
-        batch::execute(&self.cluster, &mut self.connections, operations)
+        batch::execute(
+            &self.cluster,
+            &mut self.connections,
+            operations,
+            self.settings,
+        )
     }
 }
 
@@ -63,11 +70,12 @@ impl ClusterClient {
 pub(crate) fn connection(
     connections: &mut HashMap<NodeId, Connection>,
     node: NodeConfig,
+    settings: ClientBuilder,
 ) -> Result<&mut Connection, ClientError> {
     match connections.entry(node.id) {
         Entry::Occupied(entry) => Ok(entry.into_mut()),
         Entry::Vacant(entry) => {
-            let connection = Connection::connect(node.address)?;
+            let connection = Connection::connect(node.address, settings)?;
 
             Ok(entry.insert(connection))
         }
@@ -77,9 +85,14 @@ pub(crate) fn connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
     use std::num::NonZeroU32;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
 
     use crate::Batch;
+    use crate::frame::read_frame;
 
     fn configuration() -> ClusterConfig {
         ClusterConfig::balanced(
@@ -94,14 +107,14 @@ mod tests {
 
     #[test]
     fn establishes_connections_lazily() {
-        let client = ClusterClient::new(configuration());
+        let client = ClusterClient::new(configuration(), ClientBuilder::new());
 
         assert!(client.connections.is_empty());
     }
 
     #[test]
     fn accepts_empty_batch() {
-        let mut client = ClusterClient::new(configuration());
+        let mut client = ClusterClient::new(configuration(), ClientBuilder::new());
 
         assert!(client.execute_batch(&[]).is_empty());
         assert!(client.connections.is_empty());
@@ -109,10 +122,47 @@ mod tests {
 
     #[test]
     fn accepts_constructed_empty_batch() {
-        let mut client = ClusterClient::new(configuration());
+        let mut client = ClusterClient::new(configuration(), ClientBuilder::new());
         let batch = Batch::new();
 
         assert!(client.execute_batch(batch.operations()).is_empty());
         assert!(client.connections.is_empty());
+    }
+
+    #[test]
+    fn applies_timeouts_to_lazy_batch_connections() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+
+        let cluster = ClusterConfig::balanced(
+            NonZeroU32::MIN,
+            vec![NodeConfig {
+                id: 0,
+                address: listener.local_addr().unwrap(),
+            }],
+        )
+        .unwrap();
+
+        let (release, wait) = mpsc::channel();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut input = Vec::new();
+
+            assert!(read_frame(&mut stream, &mut input).unwrap());
+
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+
+        let mut client = ClientBuilder::new()
+            .read_timeout(Duration::from_millis(100))
+            .cluster(cluster);
+
+        let responses = client.execute_batch(Batch::new().get("key"));
+
+        release.send(()).unwrap();
+        server.join().unwrap();
+
+        assert_eq!(responses.len(), 1);
+        assert!(responses[0].as_ref().unwrap_err().is_timeout());
     }
 }

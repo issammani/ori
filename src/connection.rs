@@ -1,15 +1,16 @@
 //! Persistent TCP connections to individual ori nodes.
 
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{self, BufReader, BufWriter, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
+use std::time::Duration;
 
 use kata::decode;
 
 use crate::codec::{INITIAL_BUFFER_SIZE, encode};
 use crate::frame::{read_frame, write_frame};
 use crate::protocol::{MAX_BATCH_LEN, Reply, Request, WireError, WireOperation};
-use crate::{ClientError, Operation, Response};
+use crate::{ClientBuilder, ClientError, Operation, Response};
 
 /// A persistent connection to an ori node.
 ///
@@ -24,11 +25,18 @@ pub(crate) struct Connection {
 }
 
 impl Connection {
-    /// Establishes a connection to an ori node.
-    pub(crate) fn connect(address: impl ToSocketAddrs) -> Result<Self, ClientError> {
-        let stream = TcpStream::connect(address)?;
+    /// Establishes a connection using the supplied settings.
+    pub(crate) fn connect(
+        address: impl ToSocketAddrs,
+        settings: ClientBuilder,
+    ) -> Result<Self, ClientError> {
+        validate_timeouts(settings)?;
+
+        let stream = connect_stream(address, settings.connect_timeout)?;
 
         stream.set_nodelay(true)?;
+        stream.set_read_timeout(settings.read_timeout)?;
+        stream.set_write_timeout(settings.write_timeout)?;
 
         let reader = BufReader::new(stream.try_clone()?);
         let writer = BufWriter::new(stream);
@@ -195,5 +203,106 @@ impl Connection {
         self.connected = false;
 
         let _ = self.reader.get_ref().shutdown(Shutdown::Both);
+    }
+}
+
+/// Validates timeout settings before establishing a connection.
+fn validate_timeouts(settings: ClientBuilder) -> io::Result<()> {
+    for timeout in [
+        settings.connect_timeout,
+        settings.read_timeout,
+        settings.write_timeout,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if timeout.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "timeouts must be greater than zero",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Connects to the first reachable resolved socket address.
+///
+/// Each address receives its own connection timeout.
+fn connect_stream(address: impl ToSocketAddrs, timeout: Option<Duration>) -> io::Result<TcpStream> {
+    let Some(timeout) = timeout else {
+        return TcpStream::connect(address);
+    };
+
+    let mut last_error = None;
+
+    for address in address.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&address, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = Some(error),
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "address resolved to no socket addresses",
+        )
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn applies_socket_timeouts() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+
+        let settings = ClientBuilder::new()
+            .read_timeout(Duration::from_secs(2))
+            .write_timeout(Duration::from_secs(3));
+
+        let connection = Connection::connect(listener.local_addr().unwrap(), settings).unwrap();
+
+        assert_eq!(
+            connection.reader.get_ref().read_timeout().unwrap(),
+            Some(Duration::from_secs(2))
+        );
+
+        assert_eq!(
+            connection.writer.get_ref().write_timeout().unwrap(),
+            Some(Duration::from_secs(3))
+        );
+    }
+
+    #[test]
+    fn disables_socket_timeouts() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+
+        let settings = ClientBuilder::new()
+            .connect_timeout(None)
+            .request_timeout(None);
+
+        let connection = Connection::connect(listener.local_addr().unwrap(), settings).unwrap();
+
+        assert_eq!(connection.reader.get_ref().read_timeout().unwrap(), None);
+
+        assert_eq!(connection.writer.get_ref().write_timeout().unwrap(), None);
+    }
+
+    #[test]
+    fn rejects_zero_timeouts() {
+        let settings = ClientBuilder::new().connect_timeout(Duration::ZERO);
+
+        let result = Connection::connect("127.0.0.1:0", settings);
+
+        assert!(matches!(
+            result,
+            Err(ClientError::Io(error))
+                if error.kind() == io::ErrorKind::InvalidInput
+        ));
     }
 }

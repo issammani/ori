@@ -5,6 +5,7 @@
 mod batch;
 mod batch_builder;
 mod client;
+mod client_builder;
 mod cluster;
 mod cluster_builder;
 mod cluster_client;
@@ -24,6 +25,7 @@ mod worker;
 
 pub use batch_builder::Batch;
 pub use client::{Client, ClientError};
+pub use client_builder::ClientBuilder;
 pub use cluster::{ClusterConfig, ClusterError, NodeConfig, NodeId};
 pub use cluster_builder::ClusterBuilder;
 pub use hash::hash;

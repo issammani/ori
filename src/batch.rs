@@ -7,7 +7,7 @@ use std::vec::IntoIter;
 use crate::cluster_client::connection;
 use crate::connection::Connection;
 use crate::protocol::{MAX_BATCH_LEN, WireOperation};
-use crate::{ClientError, ClusterConfig, NodeId, Operation, Response};
+use crate::{ClientBuilder, ClientError, ClusterConfig, NodeId, Operation, Response};
 
 type IndexedOperation<'a> = (usize, WireOperation<'a>);
 type BatchResponses = Vec<Result<Response, ClientError>>;
@@ -47,12 +47,13 @@ pub(crate) fn execute(
     cluster: &ClusterConfig,
     connections: &mut HashMap<NodeId, Connection>,
     operations: &[Operation],
+    settings: ClientBuilder,
 ) -> BatchResponses {
     let mut responses: BatchResponses = (0..operations.len())
         .map(|_| Err(ClientError::NotExecuted))
         .collect();
 
-    let mut groups = prepare(cluster, connections, operations, &mut responses);
+    let mut groups = prepare(cluster, connections, operations, &mut responses, settings);
 
     while !groups.is_empty() {
         for (&id, group) in &mut groups {
@@ -79,13 +80,14 @@ fn prepare<'a>(
     connections: &mut HashMap<NodeId, Connection>,
     operations: &'a [Operation],
     responses: &mut [Result<Response, ClientError>],
+    settings: ClientBuilder,
 ) -> HashMap<NodeId, Group<'a>> {
     let mut groups = HashMap::new();
 
     for (id, operations) in partition(cluster, operations) {
         let node = *cluster.node(id).unwrap();
 
-        match connection(connections, node) {
+        match connection(connections, node, settings) {
             Ok(_) => {
                 groups.insert(
                     id,
