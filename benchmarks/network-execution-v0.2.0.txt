@@ -1,0 +1,36 @@
+Ori: Network execution
+Entries: 1048576
+Value size: 128 bytes
+Transport: loopback TCP
+
+standalone/single                            28561.37 ns/op     0.04 Mops/s
+standalone/batch/1                           31511.09 ns/op     0.03 Mops/s
+standalone/batch/16                           3594.63 ns/op     0.28 Mops/s
+standalone/batch/64                           1321.83 ns/op     0.76 Mops/s
+standalone/batch/256                           598.97 ns/op     1.67 Mops/s
+standalone/batch/1024                          354.32 ns/op     2.82 Mops/s
+standalone/clients/1/batch/256                 590.66 ns/op     1.69 Mops/s
+standalone/clients/2/batch/256                 324.48 ns/op     3.08 Mops/s
+standalone/clients/4/batch/256                 193.17 ns/op     5.18 Mops/s
+standalone/clients/8/batch/256                 143.17 ns/op     6.98 Mops/s
+
+cluster/2/batch/1                            32595.00 ns/op     0.03 Mops/s
+cluster/2/batch/16                            5292.52 ns/op     0.19 Mops/s
+cluster/2/batch/64                            1380.61 ns/op     0.72 Mops/s
+cluster/2/batch/256                            493.86 ns/op     2.02 Mops/s
+cluster/2/batch/1024                           269.89 ns/op     3.71 Mops/s
+cluster/2/clients/1/batch/256                  508.37 ns/op     1.97 Mops/s
+cluster/2/clients/2/batch/256                  386.76 ns/op     2.59 Mops/s
+cluster/2/clients/4/batch/256                  174.44 ns/op     5.73 Mops/s
+cluster/2/clients/8/batch/256                  130.50 ns/op     7.66 Mops/s
+
+cluster/4/batch/1                            32164.73 ns/op     0.03 Mops/s
+cluster/4/batch/16                            4800.42 ns/op     0.21 Mops/s
+cluster/4/batch/64                            1301.78 ns/op     0.77 Mops/s
+cluster/4/batch/256                            600.30 ns/op     1.67 Mops/s
+cluster/4/batch/1024                           235.62 ns/op     4.24 Mops/s
+cluster/4/clients/1/batch/256                  496.74 ns/op     2.01 Mops/s
+cluster/4/clients/2/batch/256                  305.10 ns/op     3.28 Mops/s
+cluster/4/clients/4/batch/256                  230.93 ns/op     4.33 Mops/s
+cluster/4/clients/8/batch/256                  173.66 ns/op     5.76 Mops/s
+

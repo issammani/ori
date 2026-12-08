@@ -31,7 +31,7 @@ Add ori as a dependency:
 
 ```toml
 [dependencies]
-ori = { git = "https://github.com/issammani/ori", tag = "v0.1.0" }
+ori = { git = "https://github.com/issammani/ori", tag = "v0.2.0" }
 ```
 
 ### Local storage
@@ -41,11 +41,11 @@ use ori::Storage;
 
 let mut storage = Storage::new();
 
-storage.put(b"hello".to_vec(), b"world".to_vec());
+storage.put("hello", "world");
 
-assert_eq!(storage.get(b"hello"), Some(b"world".as_slice()));
+assert_eq!(storage.get("hello"), Some(b"world".as_slice()));
 
-storage.delete(b"hello");
+storage.delete("hello");
 ```
 
 ### Standalone server
@@ -54,46 +54,57 @@ storage.delete(b"hello");
 cargo run --release -- 127.0.0.1:7400
 ```
 
+Alternatively, start a server programmatically:
+
+```rust
+use ori::Server;
+
+Server::bind("127.0.0.1:7400")?.run()?;
+```
+
 Connect to the server:
 
 ```rust
 use ori::Client;
 
-let mut client = Client::connect("127.0.0.1:7400").unwrap();
+let mut client = Client::connect("127.0.0.1:7400")?;
 
-client.put(b"hello", b"world").unwrap();
+client.put("hello", "world")?;
 
-assert_eq!(
-    client.get(b"hello").unwrap(),
-    Some(b"world".to_vec())
-);
+assert_eq!(client.get("hello")?, Some(b"world".to_vec()));
 
-client.delete(b"hello").unwrap();
+client.delete("hello")?;
 ```
+
+### Server configuration
+
+```rust
+use ori::Server;
+
+Server::builder()
+    .address("127.0.0.1:7400")
+    .shards(256)
+    .workers(8)
+    .queue_capacity(64)
+    .build()?
+    .run()?;
+```
+
+By default, a standalone server uses 256 shards, one worker per
+available logical CPU, and a queue capacity of 64.
 
 ### Cluster
 
 Define a static cluster configuration:
 
 ```rust
-use std::num::NonZeroU32;
+use ori::ClusterConfig;
 
-use ori::{ClusterConfig, NodeConfig};
-
-let cluster = ClusterConfig::balanced(
-    NonZeroU32::new(256).unwrap(),
-    vec![
-        NodeConfig {
-            id: 0,
-            address: "127.0.0.1:7400".parse().unwrap(),
-        },
-        NodeConfig {
-            id: 1,
-            address: "127.0.0.1:7401".parse().unwrap(),
-        },
-    ],
-)
-.unwrap();
+let cluster = ClusterConfig::builder()
+    .shards(256)
+    .node(0, "127.0.0.1:7400")
+    .node(1, "127.0.0.1:7401")
+    .build()?;
 ```
 
 Start each node with the same configuration and its respective node ID:
@@ -101,50 +112,117 @@ Start each node with the same configuration and its respective node ID:
 ```rust
 use ori::Server;
 
-let server = Server::bind_cluster(
-    &cluster,
-    0,
-    NonZeroU32::new(4).unwrap(),
-    64,
-)
-.unwrap();
-
-server.run().unwrap();
+Server::cluster(&cluster, 0)?.run()?;
 ```
 
-Clients route operations directly to the owning node:
+Clients use the same API for standalone servers and clusters:
 
 ```rust
-use ori::ClusterClient;
+use ori::Client;
 
-let mut client = ClusterClient::new(cluster);
+let mut client = Client::cluster(cluster);
 
-client.put(b"hello", b"world").unwrap();
-client.get(b"hello").unwrap();
+client.put("hello", "world")?;
+client.get("hello")?;
 ```
+
+Cluster connections are established lazily. Operations are routed
+directly to the node responsible for the key.
 
 ### Batch operations
 
 ```rust
-use ori::Operation;
+use ori::Batch;
 
-let responses = client.execute_batch(&[
-    Operation::Put {
-        key: b"hello".to_vec(),
-        value: b"world".to_vec(),
-    },
-    Operation::Get {
-        key: b"hello".to_vec(),
-    },
-]);
+let batch = Batch::new()
+    .put("hello", "world")
+    .get("hello")
+    .delete("hello");
 
-for response in responses {
-    println!("{:?}", response.unwrap());
+for response in client.execute_batch(batch) {
+    println!("{:?}", response?);
 }
 ```
 
 Batch responses preserve submission order. Operations targeting the
-same key execute in order within a batch. Batches are not atomic.
+same key execute in order within a batch. Large batches are split into
+bounded wire requests.
+
+Batches are not atomic. Failed operations do not roll back successful
+operations.
+
+### Typed values
+
+Values can be encoded and decoded using Kata. Add Kata as a dependency
+to use its derive macros:
+
+```toml
+kata = { git = "https://github.com/issammani/kata", tag = "v0.2.0", features = ["derive"] }
+```
+
+```rust
+use kata::{Encode, Decode};
+
+#[derive(Debug, Encode, Decode)]
+struct User {
+    id: u64,
+    name: String,
+}
+
+let user = User {
+    id: 42,
+    name: "Alice".into(),
+};
+
+client.put_encoded("user:42", &user)?;
+
+let user = client.get_decoded::<User>("user:42")?;
+```
+
+Typed values are also supported in batches:
+
+```rust
+let batch = Batch::new()
+    .put_encoded("counter", &42_u64)?
+    .get("counter");
+
+let responses = client.execute_batch(batch);
+
+let value = responses[1].as_ref()?.decode_value::<u64>()?;
+```
+
+Serialization takes place entirely on the client. The server stores
+encoded bytes without knowledge of application types or schemas.
+
+### Client configuration
+
+```rust
+use std::time::Duration;
+
+use ori::Client;
+
+let mut client = Client::builder()
+    .connect_timeout(Duration::from_secs(5))
+    .request_timeout(Duration::from_secs(10))
+    .connect("127.0.0.1:7400")?;
+```
+
+The same builder supports cluster connections through `.cluster(config)`.
+
+Default timeouts are five seconds per connection attempt and thirty
+seconds for socket reads and writes. These are socket-level timeouts,
+not end-to-end request deadlines.
+
+A connection failure may leave the execution status of a submitted
+operation unknown. Operations are not automatically retried.
+
+### Low-level API
+
+Storage workers, shards and routing primitives are available through
+`ori::engine`.
+
+Wire messages and transport framing are available through
+`ori::protocol` and `ori::frame`.
 
 ## Benchmarks
 
@@ -156,9 +234,12 @@ Apple M4 Pro, macOS 26.6.2, Rust 1.89.0.
 | Raw storage GET | 14.52 Mops/s |
 | Single worker, batch 1024 | 4.14 Mops/s |
 | 8 workers, batch 256 | 23.95 Mops/s |
-| Standalone TCP, 8 clients | 5.78 Mops/s |
-| 2-node cluster, 8 clients | 6.18 Mops/s |
-| 4-node cluster, 8 clients | 4.90 Mops/s |
+| Standalone TCP, 8 clients | 5.22 Mops/s |
+| 2-node cluster, 8 clients | 6.17 Mops/s |
+| 4-node cluster, 8 clients | 5.67 Mops/s |
+
+Storage and worker results are from v0.1.0. Network results are from
+v0.2.0.
 
 Network benchmarks use loopback TCP, eight total storage workers,
 and a batch size of 256 for concurrent clients. All nodes run on the
@@ -184,7 +265,8 @@ Recorded results are available in [benchmarks/](benchmarks/).
 - No replication, persistence or automatic failover.
 - No transactions or atomic batches.
 - No authentication or transport encryption.
-- No automatic reconnection or request timeouts.
+- No automatic reconnection or retries.
+- Keys are limited to 255 bytes and values to 65,535 bytes.
 
 Ori is experimental and intended for trusted networks.
 
