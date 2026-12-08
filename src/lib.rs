@@ -4,8 +4,11 @@
 
 mod client;
 mod cluster;
+mod cluster_client;
+mod codec;
 pub mod frame;
 mod hash;
+mod node;
 mod operation;
 pub mod protocol;
 mod server;
@@ -15,6 +18,7 @@ mod worker;
 
 pub use client::{Client, ClientError};
 pub use cluster::{ClusterConfig, ClusterError, NodeConfig, NodeId};
+pub use cluster_client::ClusterClient;
 pub use hash::hash;
 pub use operation::{Operation, Response, RoutedOperation};
 pub use server::{Server, ServerError};

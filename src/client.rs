@@ -3,9 +3,10 @@
 use std::io::{self, BufReader, BufWriter, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 
-use kata::{Encode, decode};
+use kata::decode;
 
-use crate::frame::{FrameError, MAX_FRAME_SIZE, read_frame, write_frame};
+use crate::codec::{INITIAL_BUFFER_SIZE, encode};
+use crate::frame::{FrameError, read_frame, write_frame};
 use crate::protocol::{Reply, Request, WireError, WireOperation};
 use crate::{Operation, Response};
 
@@ -70,7 +71,7 @@ impl Client {
             reader,
             writer,
             input: Vec::new(),
-            output: vec![0; 4096],
+            output: vec![0; INITIAL_BUFFER_SIZE],
             connected: true,
         })
     }
@@ -144,7 +145,7 @@ impl Client {
             return Err(ClientError::Disconnected);
         }
 
-        let length = encode_request(request, &mut self.output)?;
+        let length = encode(request, &mut self.output)?;
 
         if let Err(error) = self.transmit(length) {
             self.connected = false;
@@ -180,45 +181,15 @@ impl Client {
     }
 }
 
-/// Encodes a request into a reusable, bounded output buffer.
-fn encode_request(request: &Request<'_>, buffer: &mut Vec<u8>) -> Result<usize, ClientError> {
-    loop {
-        match request.encode_into(buffer) {
-            Ok(length) => return Ok(length),
-            Err(kata::Error::BufferTooSmall) if buffer.len() < MAX_FRAME_SIZE => {
-                let length = (buffer.len() * 2).clamp(4096, MAX_FRAME_SIZE);
-
-                buffer.resize(length, 0);
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::thread;
 
+    use kata::Encode;
+
     use crate::protocol::WireResponse;
-
-    #[test]
-    fn grows_request_buffer() {
-        let value = vec![42; 8192];
-
-        let request = Request::Single(WireOperation::Put {
-            key: b"key",
-            value: &value,
-        });
-
-        let mut buffer = vec![0; 16];
-
-        let length = encode_request(&request, &mut buffer).unwrap();
-        let decoded: Request<'_> = decode(&buffer[..length]).unwrap();
-
-        assert_eq!(decoded, request);
-    }
 
     #[test]
     fn rejects_unexpected_response() {
