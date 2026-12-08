@@ -7,6 +7,7 @@ mod client;
 mod cluster;
 mod cluster_client;
 mod codec;
+mod error;
 pub mod frame;
 mod hash;
 mod node;
