@@ -1,0 +1,45 @@
+Ori: Network execution without dispatch threads
+Date: Tue Dec  8 02:36:47 UTC 2026
+CPU: Apple M4 Pro
+OS: macOS 26.6.2
+Compiler: rustc 1.89.0 (29483883e 2025-08-04)
+
+   Compiling ori v0.1.0 (/Users/issam/sandbox/ori)
+    Finished `bench` profile [optimized] target(s) in 1.75s
+     Running benches/network.rs (target/release/deps/network-6943328ef8572187)
+Ori: Network execution
+Entries: 1048576
+Value size: 128 bytes
+Transport: loopback TCP
+
+standalone/single                            36964.71 ns/op     0.03 Mops/s
+standalone/batch/1                           37761.16 ns/op     0.03 Mops/s
+standalone/batch/16                           4023.74 ns/op     0.25 Mops/s
+standalone/batch/64                           1319.25 ns/op     0.76 Mops/s
+standalone/batch/256                           748.87 ns/op     1.34 Mops/s
+standalone/batch/1024                          621.29 ns/op     1.61 Mops/s
+standalone/clients/1/batch/256                 754.80 ns/op     1.32 Mops/s
+standalone/clients/2/batch/256                 387.63 ns/op     2.58 Mops/s
+standalone/clients/4/batch/256                 250.30 ns/op     4.00 Mops/s
+standalone/clients/8/batch/256                 172.98 ns/op     5.78 Mops/s
+
+cluster/2/batch/1                            38111.37 ns/op     0.03 Mops/s
+cluster/2/batch/16                            4627.73 ns/op     0.22 Mops/s
+cluster/2/batch/64                            1468.06 ns/op     0.68 Mops/s
+cluster/2/batch/256                            590.96 ns/op     1.69 Mops/s
+cluster/2/batch/1024                           351.01 ns/op     2.85 Mops/s
+cluster/2/clients/1/batch/256                  591.27 ns/op     1.69 Mops/s
+cluster/2/clients/2/batch/256                  324.52 ns/op     3.08 Mops/s
+cluster/2/clients/4/batch/256                  228.11 ns/op     4.38 Mops/s
+cluster/2/clients/8/batch/256                  161.94 ns/op     6.18 Mops/s
+
+cluster/4/batch/1                            38529.30 ns/op     0.03 Mops/s
+cluster/4/batch/16                            5388.62 ns/op     0.19 Mops/s
+cluster/4/batch/64                            1573.34 ns/op     0.64 Mops/s
+cluster/4/batch/256                            558.10 ns/op     1.79 Mops/s
+cluster/4/batch/1024                           283.05 ns/op     3.53 Mops/s
+cluster/4/clients/1/batch/256                  559.47 ns/op     1.79 Mops/s
+cluster/4/clients/2/batch/256                  329.88 ns/op     3.03 Mops/s
+cluster/4/clients/4/batch/256                  222.50 ns/op     4.49 Mops/s
+cluster/4/clients/8/batch/256                  204.03 ns/op     4.90 Mops/s
+

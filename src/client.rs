@@ -127,9 +127,28 @@ impl Client {
         operations: Vec<WireOperation<'_>>,
     ) -> Result<Vec<Result<Response, WireError>>, ClientError> {
         let count = operations.len();
-        let request = Request::Batch(operations);
 
-        match self.exchange(&request)? {
+        self.send_batch(operations)?;
+        self.receive_batch(count)
+    }
+
+    /// Sends a batch without waiting for its response.
+    ///
+    /// The caller must receive the corresponding reply before
+    /// submitting another request on this connection.
+    pub(crate) fn send_batch(
+        &mut self,
+        operations: Vec<WireOperation<'_>>,
+    ) -> Result<(), ClientError> {
+        self.send(&Request::Batch(operations))
+    }
+
+    /// Receives the response to a previously submitted batch.
+    pub(crate) fn receive_batch(
+        &mut self,
+        count: usize,
+    ) -> Result<Vec<Result<Response, WireError>>, ClientError> {
+        match self.receive()? {
             Reply::Batch(responses) if responses.len() == count => Ok(responses
                 .into_iter()
                 .map(|response| response.into_owned())
@@ -141,19 +160,19 @@ impl Client {
     /// Executes a borrowed operation without allocating its
     /// key or value on the client side.
     fn execute_wire(&mut self, operation: WireOperation<'_>) -> Result<Response, ClientError> {
-        let request = Request::Single(operation);
+        self.send(&Request::Single(operation))?;
 
-        match self.exchange(&request)? {
+        match self.receive()? {
             Reply::Single(response) => Ok(response.into_owned()?),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }
 
-    /// Sends a request and receives its corresponding reply.
+    /// Encodes and transmits a request.
     ///
-    /// The decoded reply borrows from the receive buffer until
-    /// the caller converts it into an owned response.
-    fn exchange(&mut self, request: &Request<'_>) -> Result<Reply<'_>, ClientError> {
+    /// Encoding failures leave the connection intact because
+    /// no request data has been transmitted.
+    fn send(&mut self, request: &Request<'_>) -> Result<(), ClientError> {
         if !self.connected {
             return Err(ClientError::Disconnected);
         }
@@ -161,11 +180,32 @@ impl Client {
         let length = encode(request, &mut self.output)?;
 
         if let Err(error) = self.transmit(length) {
-            self.connected = false;
-
-            let _ = self.reader.get_ref().shutdown(Shutdown::Both);
+            self.disconnect();
 
             return Err(error);
+        }
+
+        Ok(())
+    }
+
+    /// Receives and decodes a reply borrowing from the input buffer.
+    fn receive(&mut self) -> Result<Reply<'_>, ClientError> {
+        if !self.connected {
+            return Err(ClientError::Disconnected);
+        }
+
+        match read_frame(&mut self.reader, &mut self.input) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.disconnect();
+
+                return Err(ClientError::Disconnected);
+            }
+            Err(error) => {
+                self.disconnect();
+
+                return Err(error.into());
+            }
         }
 
         match decode(&self.input) {
@@ -180,17 +220,20 @@ impl Client {
         }
     }
 
-    /// Transfers a complete request and reads its response frame.
+    /// Transfers a complete request frame.
     fn transmit(&mut self, length: usize) -> Result<(), ClientError> {
         write_frame(&mut self.writer, &self.output[..length])?;
 
         self.writer.flush()?;
 
-        if !read_frame(&mut self.reader, &mut self.input)? {
-            return Err(ClientError::Disconnected);
-        }
-
         Ok(())
+    }
+
+    /// Closes a connection whose protocol state is no longer reliable.
+    fn disconnect(&mut self) {
+        self.connected = false;
+
+        let _ = self.reader.get_ref().shutdown(Shutdown::Both);
     }
 }
 

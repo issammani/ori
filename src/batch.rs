@@ -2,13 +2,20 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::thread;
+use std::vec::IntoIter;
 
+use crate::cluster_client::connection;
 use crate::protocol::{MAX_BATCH_LEN, WireOperation};
 use crate::{Client, ClientError, ClusterConfig, NodeId, Operation, Response};
 
 type IndexedOperation<'a> = (usize, WireOperation<'a>);
 type BatchResponses = Vec<Result<Response, ClientError>>;
+
+/// Operations awaiting execution on a destination node.
+struct Group<'a> {
+    operations: IntoIter<IndexedOperation<'a>>,
+    pending: Vec<usize>,
+}
 
 /// Partitions operations by their destination node.
 fn partition<'a>(
@@ -32,117 +39,131 @@ fn partition<'a>(
 
 /// Executes a distributed batch and restores response order.
 ///
-/// Each destination receives its operations in submission
-/// order. Independent destinations execute concurrently.
+/// Requests are submitted to all destination nodes before
+/// their responses are collected. Each connection has at
+/// most one outstanding request.
 pub(crate) fn execute(
     cluster: &ClusterConfig,
     connections: &mut HashMap<NodeId, Client>,
     operations: &[Operation],
 ) -> BatchResponses {
-    let mut groups = partition(cluster, operations);
-
     let mut responses: BatchResponses = (0..operations.len())
         .map(|_| Err(ClientError::Disconnected))
         .collect();
 
-    for &id in groups.keys() {
-        let node = cluster.node(id).unwrap();
+    let mut groups = prepare(cluster, connections, operations, &mut responses);
 
-        if let Err(error) = crate::cluster_client::connection(connections, *node) {
-            let error = Arc::new(error);
+    while !groups.is_empty() {
+        for (&id, group) in &mut groups {
+            let client = connections.get_mut(&id).unwrap();
 
-            for (index, _) in &groups[&id] {
-                responses[*index] = Err(ClientError::Batch(Arc::clone(&error)));
-            }
+            submit(client, group, &mut responses);
         }
+
+        for (&id, group) in &mut groups {
+            let client = connections.get_mut(&id).unwrap();
+
+            collect(client, group, &mut responses);
+        }
+
+        groups.retain(|_, group| group.operations.len() != 0);
     }
-
-    if groups.len() == 1 {
-        let (id, group) = groups.into_iter().next().unwrap();
-
-        if let Some(client) = connections.get_mut(&id) {
-            let (indices, operations): (Vec<_>, Vec<_>) = group.into_iter().unzip();
-
-            restore(&mut responses, indices, execute_group(client, operations));
-        }
-
-        return responses;
-    }
-
-    thread::scope(|scope| {
-        let mut pending = Vec::with_capacity(groups.len());
-
-        for (&id, client) in connections {
-            let Some(group) = groups.remove(&id) else {
-                continue;
-            };
-
-            let (indices, operations): (Vec<_>, Vec<_>) = group.into_iter().unzip();
-
-            let handle = scope.spawn(move || execute_group(client, operations));
-
-            pending.push((indices, handle));
-        }
-
-        for (indices, handle) in pending {
-            if let Ok(results) = handle.join() {
-                restore(&mut responses, indices, results);
-            }
-        }
-    });
 
     responses
 }
 
-/// Executes a node-local group in bounded wire batches.
-///
-/// Operations remain borrowed from the original caller.
-/// Requests to the same node are issued sequentially.
-fn execute_group(client: &mut Client, operations: Vec<WireOperation<'_>>) -> BatchResponses {
-    let mut responses = Vec::with_capacity(operations.len());
-    let mut operations = operations.into_iter();
+/// Establishes connections and prepares node-local operation groups.
+fn prepare<'a>(
+    cluster: &ClusterConfig,
+    connections: &mut HashMap<NodeId, Client>,
+    operations: &'a [Operation],
+    responses: &mut [Result<Response, ClientError>],
+) -> HashMap<NodeId, Group<'a>> {
+    let mut groups = HashMap::new();
 
-    loop {
-        let batch: Vec<_> = operations.by_ref().take(MAX_BATCH_LEN).collect();
+    for (id, operations) in partition(cluster, operations) {
+        let node = *cluster.node(id).unwrap();
 
-        if batch.is_empty() {
-            break;
-        }
-
-        let count = batch.len();
-
-        match client.execute_wire_batch(batch) {
-            Ok(results) => {
-                responses.extend(
-                    results
-                        .into_iter()
-                        .map(|result| result.map_err(ClientError::from)),
+        match connection(connections, node) {
+            Ok(_) => {
+                groups.insert(
+                    id,
+                    Group {
+                        operations: operations.into_iter(),
+                        pending: Vec::new(),
+                    },
                 );
             }
             Err(error) => {
-                let error = Arc::new(error);
-
-                responses.extend((0..count).map(|_| Err(ClientError::Batch(Arc::clone(&error)))));
-
-                // Earlier mutations may have executed even
-                // when no response was received.
-                responses.extend(operations.map(|_| Err(ClientError::Disconnected)));
-
-                break;
+                fail(
+                    responses,
+                    operations.into_iter().map(|(index, _)| index),
+                    error,
+                );
             }
         }
     }
 
-    responses
+    groups
 }
 
-/// Restores node-local results to their original batch positions.
-fn restore(
+/// Submits the next bounded batch to a destination node.
+fn submit(
+    client: &mut Client,
+    group: &mut Group<'_>,
     responses: &mut [Result<Response, ClientError>],
-    indices: Vec<usize>,
-    results: BatchResponses,
 ) {
-    for (index, result) in indices.into_iter().zip(results) {
-        responses[index] = result;
+    let (indices, operations): (Vec<_>, Vec<_>) =
+        group.operations.by_ref().take(MAX_BATCH_LEN).unzip();
+
+    match client.send_batch(operations) {
+        Ok(()) => {
+            group.pending = indices;
+        }
+        Err(error) => {
+            fail(responses, indices, error);
+
+            // Do not submit subsequent requests after a failure.
+            group.operations.by_ref().for_each(drop);
+        }
+    }
+}
+
+/// Collects a pending reply and restores its original positions.
+fn collect(
+    client: &mut Client,
+    group: &mut Group<'_>,
+    responses: &mut [Result<Response, ClientError>],
+) {
+    if group.pending.is_empty() {
+        return;
+    }
+
+    match client.receive_batch(group.pending.len()) {
+        Ok(results) => {
+            for (index, result) in group.pending.drain(..).zip(results) {
+                responses[index] = result.map_err(ClientError::from);
+            }
+        }
+        Err(error) => {
+            fail(responses, group.pending.drain(..), error);
+
+            // Earlier mutations may have executed even when
+            // no response was received.
+            group.operations.by_ref().for_each(drop);
+        }
+    }
+}
+
+/// Assigns a shared failure to the affected operations.
+fn fail(
+    responses: &mut [Result<Response, ClientError>],
+    indices: impl IntoIterator<Item = usize>,
+    error: ClientError,
+) {
+    let error = Arc::new(error);
+
+    for index in indices {
+        responses[index] = Err(ClientError::Batch(Arc::clone(&error)));
     }
 }
