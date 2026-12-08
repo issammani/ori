@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod frame;
 mod hash;
 mod operation;
 pub mod protocol;
