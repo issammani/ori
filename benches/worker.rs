@@ -3,7 +3,8 @@ use std::sync::Barrier;
 use std::thread;
 use std::time::Instant;
 
-use ori::{Operation, RoutedOperation, Shard, Worker};
+use ori::Operation;
+use ori::engine::{RoutedOperation, Shard, Worker};
 
 const ENTRIES: usize = 1_048_576;
 const VALUE_SIZE: usize = 128;
