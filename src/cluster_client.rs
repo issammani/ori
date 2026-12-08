@@ -74,9 +74,9 @@ impl ClusterClient {
     /// does not roll back operations executed on another node.
     pub fn execute_batch(
         &mut self,
-        operations: &[Operation],
+        operations: impl AsRef<[Operation]>,
     ) -> Vec<Result<Response, ClientError>> {
-        batch::execute(&self.cluster, &mut self.connections, operations)
+        batch::execute(&self.cluster, &mut self.connections, operations.as_ref())
     }
 
     /// Resolves a key to its destination connection.
@@ -107,6 +107,8 @@ mod tests {
     use super::*;
     use std::num::NonZeroU32;
 
+    use crate::Batch;
+
     fn configuration() -> ClusterConfig {
         ClusterConfig::balanced(
             NonZeroU32::MIN,
@@ -129,7 +131,16 @@ mod tests {
     fn accepts_empty_batch() {
         let mut client = ClusterClient::new(configuration());
 
-        assert!(client.execute_batch(&[]).is_empty());
+        assert!(client.execute_batch([]).is_empty());
+        assert!(client.connections.is_empty());
+    }
+
+    #[test]
+    fn accepts_constructed_empty_batch() {
+        let mut client = ClusterClient::new(configuration());
+        let batch = Batch::new();
+
+        assert!(client.execute_batch(&batch).is_empty());
         assert!(client.connections.is_empty());
     }
 }

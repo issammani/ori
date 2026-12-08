@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod batch;
+mod batch_builder;
 mod client;
 mod cluster;
 mod cluster_builder;
@@ -20,6 +21,7 @@ mod shard;
 mod storage;
 mod worker;
 
+pub use batch_builder::Batch;
 pub use client::{Client, ClientError};
 pub use cluster::{ClusterConfig, ClusterError, NodeConfig, NodeId};
 pub use cluster_builder::ClusterBuilder;

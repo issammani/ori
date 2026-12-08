@@ -123,9 +123,15 @@ impl Client {
     /// from connection or protocol failures.
     pub fn execute_batch(
         &mut self,
-        operations: &[Operation],
+        operations: impl AsRef<[Operation]>,
     ) -> Result<Vec<Result<Response, WireError>>, ClientError> {
-        self.execute_wire_batch(operations.iter().map(WireOperation::from).collect())
+        self.execute_wire_batch(
+            operations
+                .as_ref()
+                .iter()
+                .map(WireOperation::from)
+                .collect(),
+        )
     }
 
     /// Executes a batch without copying its keys or values.
@@ -252,6 +258,7 @@ mod tests {
 
     use kata::Encode;
 
+    use crate::Batch;
     use crate::protocol::WireResponse;
 
     #[test]
@@ -336,6 +343,58 @@ mod tests {
         let mut client = Client::connect(address).unwrap();
 
         client.put("binary", [0x00, 0xFF]).unwrap();
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn executes_constructed_batch() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut input = Vec::new();
+
+            assert!(read_frame(&mut stream, &mut input).unwrap());
+
+            let request: Request<'_> = decode(&input).unwrap();
+
+            assert_eq!(
+                request,
+                Request::Batch(vec![
+                    WireOperation::Put {
+                        key: b"hello",
+                        value: b"world",
+                    },
+                    WireOperation::Get { key: b"hello" },
+                ])
+            );
+
+            let reply = Reply::Batch(vec![
+                WireResponse::Stored,
+                WireResponse::Value { value: b"world" },
+            ]);
+
+            let mut output = [0; 128];
+            let length = reply.encode_into(&mut output).unwrap();
+
+            write_frame(&mut stream, &output[..length]).unwrap();
+        });
+
+        let mut client = Client::connect(address).unwrap();
+
+        let batch = Batch::new().put("hello", "world").get("hello");
+
+        let responses = client.execute_batch(&batch).unwrap();
+
+        assert_eq!(
+            responses,
+            vec![
+                Ok(Response::Stored),
+                Ok(Response::Value(Some(b"world".to_vec()))),
+            ]
+        );
 
         server.join().unwrap();
     }
