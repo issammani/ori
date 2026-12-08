@@ -40,13 +40,13 @@ fn key(index: usize) -> Vec<u8> {
 
 /// Starts a standalone server and populates its storage.
 fn benchmark_standalone(operations: &[Operation]) {
-    let server = Server::bind(
-        "127.0.0.1:0",
-        NonZeroU32::new(SHARD_COUNT).unwrap(),
-        NonZeroU32::new(WORKERS).unwrap(),
-        QUEUE_CAPACITY,
-    )
-    .unwrap();
+    let server = Server::builder()
+        .address("127.0.0.1:0")
+        .shards(SHARD_COUNT)
+        .workers(WORKERS)
+        .queue_capacity(QUEUE_CAPACITY)
+        .build()
+        .unwrap();
 
     let address = server.local_addr().unwrap();
 
@@ -193,10 +193,15 @@ fn start_cluster(node_count: u32) -> ClusterConfig {
     // Release the reserved addresses before binding ori servers.
     drop(listeners);
 
-    let workers = NonZeroU32::new(WORKERS / node_count).unwrap();
+    let workers = WORKERS / node_count;
 
     for id in 0..node_count {
-        let server = Server::bind_cluster(&cluster, id, workers, QUEUE_CAPACITY).unwrap();
+        let server = Server::builder()
+            .cluster(&cluster, id)
+            .workers(workers)
+            .queue_capacity(QUEUE_CAPACITY)
+            .build()
+            .unwrap();
 
         thread::spawn(move || {
             server.run().unwrap();

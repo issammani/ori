@@ -12,7 +12,7 @@ use crate::codec::{INITIAL_BUFFER_SIZE, encode};
 use crate::frame::{FrameError, read_frame, write_frame};
 use crate::node::Node;
 use crate::protocol::{Reply, Request, WireError, WireResponse};
-use crate::{ClusterConfig, NodeId, Response, WorkerError};
+use crate::{ClusterConfig, NodeId, Response, ServerBuilder, WorkerError};
 
 /// An error encountered while serving a connection.
 #[derive(Debug)]
@@ -50,8 +50,23 @@ pub struct Server {
 }
 
 impl Server {
+    /// Creates a builder for configuring a server.
+    pub fn builder() -> ServerBuilder {
+        ServerBuilder::new()
+    }
+
+    /// Binds a standalone server using the default configuration.
+    pub fn bind(address: impl ToSocketAddrs) -> io::Result<Self> {
+        Self::builder().address(address).build()
+    }
+
+    /// Binds a cluster node using the default worker configuration.
+    pub fn cluster(cluster: &ClusterConfig, id: NodeId) -> io::Result<Self> {
+        Self::builder().cluster(cluster, id).build()
+    }
+
     /// Binds a standalone server and starts its storage workers.
-    pub fn bind(
+    pub(crate) fn bind_standalone(
         address: impl ToSocketAddrs,
         shard_count: NonZeroU32,
         worker_count: NonZeroU32,
@@ -66,15 +81,18 @@ impl Server {
 
     /// Binds a cluster node using its configured network address
     /// and assigned shards.
-    pub fn bind_cluster(
+    pub(crate) fn bind_cluster(
         cluster: &ClusterConfig,
         id: NodeId,
         worker_count: NonZeroU32,
         queue_capacity: usize,
     ) -> io::Result<Self> {
-        let config = cluster
-            .node(id)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unknown cluster node"))?;
+        let config = cluster.node(id).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unknown cluster node: {id}"),
+            )
+        })?;
 
         let listener = TcpListener::bind(config.address)?;
 
@@ -168,14 +186,21 @@ mod tests {
     use crate::protocol::WireOperation;
 
     #[test]
+    fn binds_with_default_configuration() {
+        let server = Server::bind("127.0.0.1:0").unwrap();
+
+        assert_ne!(server.local_addr().unwrap().port(), 0);
+    }
+
+    #[test]
     fn serves_requests_over_tcp() {
-        let server = Server::bind(
-            "127.0.0.1:0",
-            NonZeroU32::new(16).unwrap(),
-            NonZeroU32::new(4).unwrap(),
-            16,
-        )
-        .unwrap();
+        let server = Server::builder()
+            .address("127.0.0.1:0")
+            .shards(16)
+            .workers(4)
+            .queue_capacity(16)
+            .build()
+            .unwrap();
 
         let address = server.local_addr().unwrap();
 
