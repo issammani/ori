@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod client;
 pub mod frame;
 mod hash;
 mod operation;
@@ -11,6 +12,7 @@ mod shard;
 mod storage;
 mod worker;
 
+pub use client::{Client, ClientError};
 pub use hash::hash;
 pub use operation::{Operation, Response, RoutedOperation};
 pub use server::{Server, ServerError};
