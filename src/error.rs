@@ -69,6 +69,10 @@ impl fmt::Display for ClusterError {
             Self::UnknownNode(id) => {
                 write!(f, "unknown cluster node: {id}")
             }
+            Self::InvalidShardCount => f.write_str("shard count must be greater than zero"),
+            Self::InvalidAddress(id) => {
+                write!(f, "invalid socket address for node: {id}")
+            }
         }
     }
 }

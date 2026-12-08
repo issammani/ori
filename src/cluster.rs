@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 
-use crate::{ShardId, shard_for};
+use crate::{ClusterBuilder, ShardId, shard_for};
 
 /// Identifies a node within a cluster.
 pub type NodeId = u32;
@@ -24,6 +24,8 @@ pub enum ClusterError {
     DuplicateAddress(SocketAddr),
     InvalidAssignmentCount,
     UnknownNode(NodeId),
+    InvalidShardCount,
+    InvalidAddress(NodeId),
 }
 
 /// Static membership and ownership information for a cluster.
@@ -39,6 +41,12 @@ pub struct ClusterConfig {
 }
 
 impl ClusterConfig {
+    /// Creates a builder for configuring cluster membership
+    /// and shard ownership.
+    pub fn builder() -> ClusterBuilder {
+        ClusterBuilder::new()
+    }
+
     /// Creates a cluster with explicit shard ownership.
     ///
     /// The position of each entry in `owners` identifies
