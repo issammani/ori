@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod batch;
 mod client;
 mod cluster;
 mod cluster_client;

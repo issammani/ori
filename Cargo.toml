@@ -15,3 +15,7 @@ harness = false
 [[bench]]
 name = "worker"
 harness = false
+
+[[bench]]
+name = "network"
+harness = false
