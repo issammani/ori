@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod client;
+mod cluster;
 pub mod frame;
 mod hash;
 mod operation;
@@ -13,6 +14,7 @@ mod storage;
 mod worker;
 
 pub use client::{Client, ClientError};
+pub use cluster::{ClusterConfig, ClusterError, NodeConfig, NodeId};
 pub use hash::hash;
 pub use operation::{Operation, Response, RoutedOperation};
 pub use server::{Server, ServerError};
