@@ -21,6 +21,7 @@ mod server;
 mod server_builder;
 mod shard;
 mod storage;
+mod typed;
 mod worker;
 
 pub use batch_builder::Batch;

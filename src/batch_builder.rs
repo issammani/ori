@@ -1,6 +1,9 @@
 //! Construction of batches of storage operations.
 
-use crate::Operation;
+use kata::Encode;
+
+use crate::typed::encode_value;
+use crate::{ClientError, Operation};
 
 /// An ordered collection of storage operations.
 ///
@@ -39,6 +42,20 @@ impl Batch {
         self.push(Operation::put(key, value));
 
         self
+    }
+
+    /// Encodes a value using Kata and appends a put operation.
+    ///
+    /// Encoding takes place during batch construction, before
+    /// any operations are submitted to a server.
+    pub fn put_encoded<T: Encode>(
+        self,
+        key: impl Into<Vec<u8>>,
+        value: &T,
+    ) -> Result<Self, ClientError> {
+        let value = encode_value(value)?;
+
+        Ok(self.put(key, value))
     }
 
     /// Appends a delete operation.
@@ -179,5 +196,17 @@ mod tests {
         let operations = batch.into_operations();
 
         assert_eq!(operations.as_ptr(), pointer);
+    }
+
+    #[test]
+    fn appends_encoded_values() {
+        let batch = Batch::new().put_encoded("counter", &42_u64).unwrap();
+
+        let Operation::Put { key, value } = &batch.operations()[0] else {
+            panic!("expected put operation");
+        };
+
+        assert_eq!(key, b"counter");
+        assert_eq!(kata::decode::<u64>(value).unwrap(), 42);
     }
 }
