@@ -11,6 +11,20 @@ pub enum WorkerError {
     Disconnected,
 }
 
+type BatchResponses = Vec<Result<Response, WorkerError>>;
+
+/// A pending batch submitted to a worker.
+pub(crate) struct PendingBatch {
+    receiver: Receiver<BatchResponses>,
+}
+
+impl PendingBatch {
+    /// Waits for the worker to finish executing the batch.
+    pub(crate) fn wait(self) -> Result<BatchResponses, WorkerError> {
+        self.receiver.recv().map_err(|_| WorkerError::Disconnected)
+    }
+}
+
 /// A message carrying operations and their response channel.
 enum Request {
     Single {
@@ -20,7 +34,7 @@ enum Request {
     },
     Batch {
         operations: Vec<RoutedOperation>,
-        reply: SyncSender<Vec<Result<Response, WorkerError>>>,
+        reply: SyncSender<BatchResponses>,
     },
 }
 
@@ -75,6 +89,17 @@ impl Worker {
         &self,
         operations: Vec<RoutedOperation>,
     ) -> Result<Vec<Result<Response, WorkerError>>, WorkerError> {
+        self.submit_batch(operations)?.wait()
+    }
+
+    /// Submits a batch without waiting for its execution.
+    ///
+    /// Submission may block when the worker's request queue
+    /// is full, preserving backpressure.
+    pub(crate) fn submit_batch(
+        &self,
+        operations: Vec<RoutedOperation>,
+    ) -> Result<PendingBatch, WorkerError> {
         let (reply, receiver) = mpsc::sync_channel(1);
 
         let sender = self.sender.as_ref().ok_or(WorkerError::Disconnected)?;
@@ -83,7 +108,7 @@ impl Worker {
             .send(Request::Batch { operations, reply })
             .map_err(|_| WorkerError::Disconnected)?;
 
-        receiver.recv().map_err(|_| WorkerError::Disconnected)
+        Ok(PendingBatch { receiver })
     }
 }
 
@@ -164,24 +189,26 @@ mod tests {
     fn stores_and_retrieves_value() {
         let worker = Worker::spawn(vec![Shard::new(0)], 16);
 
-        let response = worker.execute(
-            0,
-            Operation::Put {
-                key: b"key".to_vec(),
-                value: b"value".to_vec(),
-            },
+        assert_eq!(
+            worker.execute(
+                0,
+                Operation::Put {
+                    key: b"key".to_vec(),
+                    value: b"value".to_vec(),
+                },
+            ),
+            Ok(Response::Stored)
         );
 
-        assert_eq!(response, Ok(Response::Stored));
-
-        let response = worker.execute(
-            0,
-            Operation::Get {
-                key: b"key".to_vec(),
-            },
+        assert_eq!(
+            worker.execute(
+                0,
+                Operation::Get {
+                    key: b"key".to_vec(),
+                },
+            ),
+            Ok(Response::Value(Some(b"value".to_vec())))
         );
-
-        assert_eq!(response, Ok(Response::Value(Some(b"value".to_vec()))));
     }
 
     #[test]
@@ -198,61 +225,69 @@ mod tests {
             )
             .unwrap();
 
-        let response = worker.execute(
-            0,
-            Operation::Delete {
-                key: b"key".to_vec(),
-            },
+        assert_eq!(
+            worker.execute(
+                0,
+                Operation::Delete {
+                    key: b"key".to_vec(),
+                },
+            ),
+            Ok(Response::Deleted(true))
         );
 
-        assert_eq!(response, Ok(Response::Deleted(true)));
-
-        let response = worker.execute(
-            0,
-            Operation::Get {
-                key: b"key".to_vec(),
-            },
+        assert_eq!(
+            worker.execute(
+                0,
+                Operation::Get {
+                    key: b"key".to_vec(),
+                },
+            ),
+            Ok(Response::Value(None))
         );
-
-        assert_eq!(response, Ok(Response::Value(None)));
     }
 
     #[test]
     fn rejects_unknown_shard() {
         let worker = Worker::spawn(vec![Shard::new(0)], 16);
 
-        let response = worker.execute(
-            1,
-            Operation::Get {
-                key: b"key".to_vec(),
-            },
+        assert_eq!(
+            worker.execute(
+                1,
+                Operation::Get {
+                    key: b"key".to_vec(),
+                },
+            ),
+            Err(WorkerError::UnknownShard)
         );
-
-        assert_eq!(response, Err(WorkerError::UnknownShard));
     }
 
     #[test]
     fn owns_multiple_shards() {
         let worker = Worker::spawn(vec![Shard::new(0), Shard::new(1)], 16);
 
-        worker
-            .execute(
-                0,
-                Operation::Put {
-                    key: b"key".to_vec(),
-                    value: b"first".to_vec(),
-                },
-            )
-            .unwrap();
+        for shard in 0..2 {
+            worker
+                .execute(
+                    shard,
+                    Operation::Put {
+                        key: b"key".to_vec(),
+                        value: vec![shard as u8],
+                    },
+                )
+                .unwrap();
+        }
 
-        let response = worker.execute(
-            1,
-            Operation::Get {
-                key: b"key".to_vec(),
-            },
-        );
-
-        assert_eq!(response, Ok(Response::Value(None)));
+        for shard in 0..2 {
+            assert_eq!(
+                worker.execute(
+                    shard,
+                    Operation::Get {
+                        key: b"key".to_vec(),
+                    },
+                ),
+                Ok(Response::Value(Some(vec![shard as u8])))
+            );
+        }
     }
 
     #[test]
@@ -265,8 +300,8 @@ mod tests {
                 first.execute(
                     0,
                     Operation::Put {
-                        key: b"first".to_vec(),
-                        value: b"value".to_vec(),
+                        key: b"key".to_vec(),
+                        value: b"first".to_vec(),
                     },
                 )
             });
@@ -275,8 +310,8 @@ mod tests {
                 second.execute(
                     1,
                     Operation::Put {
-                        key: b"second".to_vec(),
-                        value: b"value".to_vec(),
+                        key: b"key".to_vec(),
+                        value: b"second".to_vec(),
                     },
                 )
             });
@@ -409,8 +444,35 @@ mod tests {
     fn accepts_empty_batch() {
         let worker = Worker::spawn(vec![Shard::new(0)], 16);
 
-        let responses = worker.execute_batch(Vec::new()).unwrap();
+        assert!(worker.execute_batch(Vec::new()).unwrap().is_empty());
+    }
 
-        assert!(responses.is_empty());
+    #[test]
+    fn submits_batches_before_waiting() {
+        let first = Worker::spawn(vec![Shard::new(0)], 16);
+        let second = Worker::spawn(vec![Shard::new(1)], 16);
+
+        let first = first
+            .submit_batch(vec![RoutedOperation {
+                shard: 0,
+                operation: Operation::Put {
+                    key: b"key".to_vec(),
+                    value: b"first".to_vec(),
+                },
+            }])
+            .unwrap();
+
+        let second = second
+            .submit_batch(vec![RoutedOperation {
+                shard: 1,
+                operation: Operation::Put {
+                    key: b"key".to_vec(),
+                    value: b"second".to_vec(),
+                },
+            }])
+            .unwrap();
+
+        assert_eq!(first.wait().unwrap(), vec![Ok(Response::Stored)]);
+        assert_eq!(second.wait().unwrap(), vec![Ok(Response::Stored)]);
     }
 }

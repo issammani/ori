@@ -90,8 +90,12 @@ impl Node {
         self.workers[worker].execute(shard, operation.into_owned())
     }
 
-    /// Groups operations by worker and restores response order
-    /// after executing the resulting worker-local batches.
+    /// Groups operations by worker and dispatches independent
+    /// batches before collecting their responses.
+    ///
+    /// Operations assigned to the same worker retain their
+    /// submission order. Responses are restored to the order
+    /// of the original batch.
     pub(crate) fn execute_batch(
         &self,
         operations: Vec<WireOperation<'_>>,
@@ -121,6 +125,8 @@ impl Node {
             }
         }
 
+        let mut pending = Vec::with_capacity(self.workers.len());
+
         for (worker, group) in self.workers.iter().zip(groups) {
             if group.is_empty() {
                 continue;
@@ -128,7 +134,13 @@ impl Node {
 
             let (indices, operations): (Vec<_>, Vec<_>) = group.into_iter().unzip();
 
-            if let Ok(results) = worker.execute_batch(operations) {
+            if let Ok(batch) = worker.submit_batch(operations) {
+                pending.push((indices, batch));
+            }
+        }
+
+        for (indices, batch) in pending {
+            if let Ok(results) = batch.wait() {
                 for (index, result) in indices.into_iter().zip(results) {
                     responses[index] = result;
                 }

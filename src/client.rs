@@ -2,6 +2,7 @@
 
 use std::io::{self, BufReader, BufWriter, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::sync::Arc;
 
 use kata::decode;
 
@@ -19,6 +20,9 @@ pub enum ClientError {
     Remote(WireError),
     UnexpectedResponse,
     Disconnected,
+
+    /// A failure shared by operations in the same batch.
+    Batch(Arc<ClientError>),
 }
 
 impl From<io::Error> for ClientError {
@@ -114,10 +118,19 @@ impl Client {
         &mut self,
         operations: &[Operation],
     ) -> Result<Vec<Result<Response, WireError>>, ClientError> {
-        let request = Request::Batch(operations.iter().map(WireOperation::from).collect());
+        self.execute_wire_batch(operations.iter().map(WireOperation::from).collect())
+    }
+
+    /// Executes a batch without copying its keys or values.
+    pub(crate) fn execute_wire_batch(
+        &mut self,
+        operations: Vec<WireOperation<'_>>,
+    ) -> Result<Vec<Result<Response, WireError>>, ClientError> {
+        let count = operations.len();
+        let request = Request::Batch(operations);
 
         match self.exchange(&request)? {
-            Reply::Batch(responses) if responses.len() == operations.len() => Ok(responses
+            Reply::Batch(responses) if responses.len() == count => Ok(responses
                 .into_iter()
                 .map(|response| response.into_owned())
                 .collect()),
