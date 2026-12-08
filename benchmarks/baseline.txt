@@ -1,0 +1,18 @@
+Ori: Storage baseline
+Date: Tue Dec  8 02:00:02 UTC 2026
+CPU: Apple M4 Pro
+OS: macOS 26.6.2
+Compiler: rustc 1.89.0 (29483883e 2025-08-04)
+
+    Finished `bench` profile [optimized] target(s) in 0.00s
+     Running benches/storage.rs (target/release/deps/storage-c73f115a2b3cd8be)
+Ori storage benchmarks
+Entries: 1000000
+Key size: 8 bytes
+Value size: 128 bytes
+
+get/existing                  68.86 ns/op      14.52 Mops/s
+get/missing                   24.95 ns/op      40.08 Mops/s
+put/insert                    74.49 ns/op      13.43 Mops/s
+put/update                   290.53 ns/op       3.44 Mops/s
+delete/existing              219.86 ns/op       4.55 Mops/s
