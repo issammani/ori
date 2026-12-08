@@ -1,0 +1,29 @@
+Ori: Worker execution
+Date: Tue Dec  8 02:08:01 UTC 2026
+CPU: Apple M4 Pro
+OS: macOS 26.6.2
+Compiler: rustc 1.89.0 (29483883e 2025-08-04)
+
+    Finished `bench` profile [optimized] target(s) in 0.00s
+     Running benches/worker.rs (target/release/deps/worker-e058b3990cb1cb23)
+Ori worker benchmarks
+Entries: 1048576
+Key size: 8 bytes
+Value size: 128 bytes
+Queue capacity: 64
+
+Individual execution
+single                              6380.76 ns/op       0.16 Mops/s
+
+Batch execution
+batch/1                             6407.48 ns/op       0.16 Mops/s
+batch/16                             663.04 ns/op       1.51 Mops/s
+batch/64                             469.72 ns/op       2.13 Mops/s
+batch/256                            323.32 ns/op       3.09 Mops/s
+batch/1024                           241.37 ns/op       4.14 Mops/s
+
+Parallel execution
+parallel/1/batch/256                 290.06 ns/op       3.45 Mops/s
+parallel/2/batch/256                 187.08 ns/op       5.35 Mops/s
+parallel/4/batch/256                  83.10 ns/op      12.03 Mops/s
+parallel/8/batch/256                  41.75 ns/op      23.95 Mops/s

@@ -10,3 +10,7 @@ license = "MIT"
 [[bench]]
 name = "storage"
 harness = false
+
+[[bench]]
+name = "worker"
+harness = false
