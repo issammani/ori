@@ -9,7 +9,7 @@ mod storage;
 mod worker;
 
 pub use hash::hash;
-pub use operation::{Operation, Response};
+pub use operation::{Operation, Response, RoutedOperation};
 pub use shard::{Shard, ShardId, shard_for};
 pub use storage::Storage;
 pub use worker::{Worker, WorkerError};

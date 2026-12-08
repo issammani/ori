@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 
-use crate::{Operation, Response, Shard, ShardId};
+use crate::{Operation, Response, RoutedOperation, Shard, ShardId};
 
 /// An error encountered when communicating with a worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11,11 +11,17 @@ pub enum WorkerError {
     Disconnected,
 }
 
-/// A message carrying an operation and its response channel.
-struct Request {
-    shard: ShardId,
-    operation: Operation,
-    reply: SyncSender<Result<Response, WorkerError>>,
+/// A message carrying operations and their response channel.
+enum Request {
+    Single {
+        shard: ShardId,
+        operation: Operation,
+        reply: SyncSender<Result<Response, WorkerError>>,
+    },
+    Batch {
+        operations: Vec<RoutedOperation>,
+        reply: SyncSender<Vec<Result<Response, WorkerError>>>,
+    },
 }
 
 /// A handle to an independently executing storage worker.
@@ -50,7 +56,7 @@ impl Worker {
         let sender = self.sender.as_ref().ok_or(WorkerError::Disconnected)?;
 
         sender
-            .send(Request {
+            .send(Request::Single {
                 shard,
                 operation,
                 reply,
@@ -58,6 +64,26 @@ impl Worker {
             .map_err(|_| WorkerError::Disconnected)?;
 
         receiver.recv().map_err(|_| WorkerError::Disconnected)?
+    }
+
+    /// Submits a batch of operations in a single request.
+    ///
+    /// Operations execute in submission order, and responses
+    /// retain that order. Individual failures do not interrupt
+    /// the remaining operations in the batch.
+    pub fn execute_batch(
+        &self,
+        operations: Vec<RoutedOperation>,
+    ) -> Result<Vec<Result<Response, WorkerError>>, WorkerError> {
+        let (reply, receiver) = mpsc::sync_channel(1);
+
+        let sender = self.sender.as_ref().ok_or(WorkerError::Disconnected)?;
+
+        sender
+            .send(Request::Batch { operations, reply })
+            .map_err(|_| WorkerError::Disconnected)?;
+
+        receiver.recv().map_err(|_| WorkerError::Disconnected)
     }
 }
 
@@ -81,12 +107,37 @@ fn run(shards: Vec<Shard>, receiver: Receiver<Request>) {
         .collect();
 
     while let Ok(request) = receiver.recv() {
-        let response = match shards.get_mut(&request.shard) {
-            Some(shard) => Ok(execute(shard, request.operation)),
-            None => Err(WorkerError::UnknownShard),
-        };
+        match request {
+            Request::Single {
+                shard,
+                operation,
+                reply,
+            } => {
+                let response = execute_routed(&mut shards, shard, operation);
 
-        let _ = request.reply.send(response);
+                let _ = reply.send(response);
+            }
+            Request::Batch { operations, reply } => {
+                let responses = operations
+                    .into_iter()
+                    .map(|request| execute_routed(&mut shards, request.shard, request.operation))
+                    .collect();
+
+                let _ = reply.send(responses);
+            }
+        }
+    }
+}
+
+/// Resolves an operation's destination within the worker.
+fn execute_routed(
+    shards: &mut HashMap<ShardId, Shard>,
+    shard: ShardId,
+    operation: Operation,
+) -> Result<Response, WorkerError> {
+    match shards.get_mut(&shard) {
+        Some(shard) => Ok(execute(shard, operation)),
+        None => Err(WorkerError::UnknownShard),
     }
 }
 
@@ -233,5 +284,133 @@ mod tests {
             assert_eq!(first.join().unwrap(), Ok(Response::Stored));
             assert_eq!(second.join().unwrap(), Ok(Response::Stored));
         });
+    }
+
+    #[test]
+    fn executes_batch_in_order() {
+        let worker = Worker::spawn(vec![Shard::new(0)], 16);
+
+        let responses = worker
+            .execute_batch(vec![
+                RoutedOperation {
+                    shard: 0,
+                    operation: Operation::Put {
+                        key: b"key".to_vec(),
+                        value: b"value".to_vec(),
+                    },
+                },
+                RoutedOperation {
+                    shard: 0,
+                    operation: Operation::Get {
+                        key: b"key".to_vec(),
+                    },
+                },
+                RoutedOperation {
+                    shard: 0,
+                    operation: Operation::Delete {
+                        key: b"key".to_vec(),
+                    },
+                },
+                RoutedOperation {
+                    shard: 0,
+                    operation: Operation::Get {
+                        key: b"key".to_vec(),
+                    },
+                },
+            ])
+            .unwrap();
+
+        assert_eq!(
+            responses,
+            vec![
+                Ok(Response::Stored),
+                Ok(Response::Value(Some(b"value".to_vec()))),
+                Ok(Response::Deleted(true)),
+                Ok(Response::Value(None)),
+            ]
+        );
+    }
+
+    #[test]
+    fn executes_batch_across_shards() {
+        let worker = Worker::spawn(vec![Shard::new(0), Shard::new(1)], 16);
+
+        let responses = worker
+            .execute_batch(vec![
+                RoutedOperation {
+                    shard: 0,
+                    operation: Operation::Put {
+                        key: b"key".to_vec(),
+                        value: b"first".to_vec(),
+                    },
+                },
+                RoutedOperation {
+                    shard: 1,
+                    operation: Operation::Put {
+                        key: b"key".to_vec(),
+                        value: b"second".to_vec(),
+                    },
+                },
+                RoutedOperation {
+                    shard: 0,
+                    operation: Operation::Get {
+                        key: b"key".to_vec(),
+                    },
+                },
+                RoutedOperation {
+                    shard: 1,
+                    operation: Operation::Get {
+                        key: b"key".to_vec(),
+                    },
+                },
+            ])
+            .unwrap();
+
+        assert_eq!(
+            responses,
+            vec![
+                Ok(Response::Stored),
+                Ok(Response::Stored),
+                Ok(Response::Value(Some(b"first".to_vec()))),
+                Ok(Response::Value(Some(b"second".to_vec()))),
+            ]
+        );
+    }
+
+    #[test]
+    fn continues_batch_after_failure() {
+        let worker = Worker::spawn(vec![Shard::new(0)], 16);
+
+        let responses = worker
+            .execute_batch(vec![
+                RoutedOperation {
+                    shard: 1,
+                    operation: Operation::Get {
+                        key: b"key".to_vec(),
+                    },
+                },
+                RoutedOperation {
+                    shard: 0,
+                    operation: Operation::Put {
+                        key: b"key".to_vec(),
+                        value: b"value".to_vec(),
+                    },
+                },
+            ])
+            .unwrap();
+
+        assert_eq!(
+            responses,
+            vec![Err(WorkerError::UnknownShard), Ok(Response::Stored),]
+        );
+    }
+
+    #[test]
+    fn accepts_empty_batch() {
+        let worker = Worker::spawn(vec![Shard::new(0)], 16);
+
+        let responses = worker.execute_batch(Vec::new()).unwrap();
+
+        assert!(responses.is_empty());
     }
 }

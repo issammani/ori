@@ -1,3 +1,5 @@
+use crate::ShardId;
+
 /// An operation submitted to a storage worker.
 ///
 /// Operations own their data so they can be transferred
@@ -14,4 +16,10 @@ pub enum Response {
     Value(Option<Vec<u8>>),
     Stored,
     Deleted(bool),
+}
+
+/// An operation associated with its destination shard.
+pub struct RoutedOperation {
+    pub shard: ShardId,
+    pub operation: Operation,
 }
