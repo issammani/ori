@@ -1,12 +1,12 @@
 # ori
 
+[![CI](https://github.com/issammani/ori/actions/workflows/ci.yml/badge.svg)](https://github.com/issammani/ori/actions/workflows/ci.yml)
+
 A minimal distributed key-value store written in Rust.
 
 Ori partitions an in-memory keyspace into independent shards, distributes
 them across nodes, and routes operations directly from clients to shard
 owners.
-
-## Architecture
 
 ## Architecture
 
