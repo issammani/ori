@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::vec::IntoIter;
 
 use crate::cluster_client::connection;
+use crate::connection::Connection;
 use crate::protocol::{MAX_BATCH_LEN, WireOperation};
-use crate::{Client, ClientError, ClusterConfig, NodeId, Operation, Response};
+use crate::{ClientError, ClusterConfig, NodeId, Operation, Response};
 
 type IndexedOperation<'a> = (usize, WireOperation<'a>);
 type BatchResponses = Vec<Result<Response, ClientError>>;
@@ -44,26 +45,26 @@ fn partition<'a>(
 /// most one outstanding request.
 pub(crate) fn execute(
     cluster: &ClusterConfig,
-    connections: &mut HashMap<NodeId, Client>,
+    connections: &mut HashMap<NodeId, Connection>,
     operations: &[Operation],
 ) -> BatchResponses {
     let mut responses: BatchResponses = (0..operations.len())
-        .map(|_| Err(ClientError::Disconnected))
+        .map(|_| Err(ClientError::NotExecuted))
         .collect();
 
     let mut groups = prepare(cluster, connections, operations, &mut responses);
 
     while !groups.is_empty() {
         for (&id, group) in &mut groups {
-            let client = connections.get_mut(&id).unwrap();
+            let connection = connections.get_mut(&id).unwrap();
 
-            submit(client, group, &mut responses);
+            submit(connection, group, &mut responses);
         }
 
         for (&id, group) in &mut groups {
-            let client = connections.get_mut(&id).unwrap();
+            let connection = connections.get_mut(&id).unwrap();
 
-            collect(client, group, &mut responses);
+            collect(connection, group, &mut responses);
         }
 
         groups.retain(|_, group| group.operations.len() != 0);
@@ -75,7 +76,7 @@ pub(crate) fn execute(
 /// Establishes connections and prepares node-local operation groups.
 fn prepare<'a>(
     cluster: &ClusterConfig,
-    connections: &mut HashMap<NodeId, Client>,
+    connections: &mut HashMap<NodeId, Connection>,
     operations: &'a [Operation],
     responses: &mut [Result<Response, ClientError>],
 ) -> HashMap<NodeId, Group<'a>> {
@@ -109,14 +110,14 @@ fn prepare<'a>(
 
 /// Submits the next bounded batch to a destination node.
 fn submit(
-    client: &mut Client,
+    connection: &mut Connection,
     group: &mut Group<'_>,
     responses: &mut [Result<Response, ClientError>],
 ) {
     let (indices, operations): (Vec<_>, Vec<_>) =
         group.operations.by_ref().take(MAX_BATCH_LEN).unzip();
 
-    match client.send_batch(operations) {
+    match connection.send_batch(operations) {
         Ok(()) => {
             group.pending = indices;
         }
@@ -131,7 +132,7 @@ fn submit(
 
 /// Collects a pending reply and restores its original positions.
 fn collect(
-    client: &mut Client,
+    connection: &mut Connection,
     group: &mut Group<'_>,
     responses: &mut [Result<Response, ClientError>],
 ) {
@@ -139,7 +140,7 @@ fn collect(
         return;
     }
 
-    match client.receive_batch(group.pending.len()) {
+    match connection.receive_batch(group.pending.len()) {
         Ok(results) => {
             for (index, result) in group.pending.drain(..).zip(results) {
                 responses[index] = result.map_err(ClientError::from);

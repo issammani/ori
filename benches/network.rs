@@ -5,7 +5,7 @@ use std::sync::Barrier;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ori::{Client, ClusterClient, ClusterConfig, NodeConfig, Operation, Response, Server};
+use ori::{Client, ClusterConfig, NodeConfig, Operation, Response, Server};
 
 const ENTRIES: usize = 1_048_576;
 const VALUE_SIZE: usize = 128;
@@ -57,7 +57,7 @@ fn benchmark_standalone(operations: &[Operation]) {
     let mut client = Client::connect(address).unwrap();
 
     populate(|operations| {
-        let responses = client.execute_batch(operations).unwrap();
+        let responses = client.execute_batch(operations);
 
         for response in responses {
             assert_eq!(response.unwrap(), Response::Stored);
@@ -78,7 +78,7 @@ fn benchmark_standalone(operations: &[Operation]) {
         let start = Instant::now();
 
         for batch in operations.chunks(size) {
-            let responses = client.execute_batch(batch).unwrap();
+            let responses = client.execute_batch(batch);
 
             for response in responses {
                 black_box(response.unwrap());
@@ -99,7 +99,7 @@ fn benchmark_standalone(operations: &[Operation]) {
             256,
             || Client::connect(address).unwrap(),
             |client, operations| {
-                let responses = client.execute_batch(operations).unwrap();
+                let responses = client.execute_batch(operations);
 
                 for response in responses {
                     black_box(response.unwrap());
@@ -125,7 +125,7 @@ fn benchmark_cluster(operations: &[Operation]) {
     for node_count in [2, 4] {
         let cluster = start_cluster(node_count);
 
-        let mut client = ClusterClient::new(cluster.clone());
+        let mut client = Client::cluster(cluster.clone());
 
         populate(|operations| {
             for response in client.execute_batch(operations) {
@@ -154,7 +154,7 @@ fn benchmark_cluster(operations: &[Operation]) {
                 operations,
                 clients,
                 256,
-                || ClusterClient::new(cluster.clone()),
+                || Client::cluster(cluster.clone()),
                 |client, operations| {
                     for response in client.execute_batch(operations) {
                         black_box(response.unwrap());

@@ -4,16 +4,17 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
 use crate::batch;
+use crate::connection::Connection;
 use crate::protocol::WireOperation;
-use crate::{Client, ClientError, ClusterConfig, NodeConfig, NodeId, Operation, Response};
+use crate::{ClientError, ClusterConfig, NodeConfig, NodeId, Operation, Response};
 
-/// A client that routes operations directly to shard owners.
+/// Routes operations directly to shard owners.
 ///
 /// Connections are established lazily and reused across
 /// requests. No intermediate node participates in routing.
-pub struct ClusterClient {
+pub(crate) struct ClusterClient {
     cluster: ClusterConfig,
-    connections: HashMap<NodeId, Client>,
+    connections: HashMap<NodeId, Connection>,
 }
 
 impl ClusterClient {
@@ -21,7 +22,7 @@ impl ClusterClient {
     ///
     /// No network connections are established until an
     /// operation is submitted.
-    pub fn new(cluster: ClusterConfig) -> Self {
+    pub(crate) fn new(cluster: ClusterConfig) -> Self {
         Self {
             cluster,
             connections: HashMap::new(),
@@ -29,40 +30,18 @@ impl ClusterClient {
     }
 
     /// Returns the cluster configuration used for routing.
-    pub fn cluster(&self) -> &ClusterConfig {
+    pub(crate) fn cluster(&self) -> &ClusterConfig {
         &self.cluster
     }
 
-    /// Returns the value associated with a key.
-    pub fn get(&mut self, key: impl AsRef<[u8]>) -> Result<Option<Vec<u8>>, ClientError> {
-        let key = key.as_ref();
-
-        self.client_for(key)?.get(key)
-    }
-
-    /// Inserts or replaces the value associated with a key.
-    pub fn put(
+    /// Executes a borrowed operation directly against its owning node.
+    pub(crate) fn execute_wire(
         &mut self,
-        key: impl AsRef<[u8]>,
-        value: impl AsRef<[u8]>,
-    ) -> Result<(), ClientError> {
-        let key = key.as_ref();
+        operation: WireOperation<'_>,
+    ) -> Result<Response, ClientError> {
+        let node = *self.cluster.route(operation.key());
 
-        self.client_for(key)?.put(key, value)
-    }
-
-    /// Removes a key, returning whether it existed.
-    pub fn delete(&mut self, key: impl AsRef<[u8]>) -> Result<bool, ClientError> {
-        let key = key.as_ref();
-
-        self.client_for(key)?.delete(key)
-    }
-
-    /// Executes an operation directly against its owning node.
-    pub fn execute(&mut self, operation: &Operation) -> Result<Response, ClientError> {
-        let wire = WireOperation::from(operation);
-
-        self.client_for(wire.key())?.execute(operation)
+        connection(&mut self.connections, node)?.execute_wire(operation)
     }
 
     /// Executes operations concurrently across destination nodes.
@@ -72,32 +51,25 @@ impl ClusterClient {
     ///
     /// A distributed batch is not atomic. A failure on one node
     /// does not roll back operations executed on another node.
-    pub fn execute_batch(
+    pub(crate) fn execute_batch(
         &mut self,
-        operations: impl AsRef<[Operation]>,
+        operations: &[Operation],
     ) -> Vec<Result<Response, ClientError>> {
-        batch::execute(&self.cluster, &mut self.connections, operations.as_ref())
-    }
-
-    /// Resolves a key to its destination connection.
-    fn client_for(&mut self, key: &[u8]) -> Result<&mut Client, ClientError> {
-        let node = *self.cluster.route(key);
-
-        connection(&mut self.connections, node)
+        batch::execute(&self.cluster, &mut self.connections, operations)
     }
 }
 
 /// Returns an existing connection or establishes a new one.
 pub(crate) fn connection(
-    connections: &mut HashMap<NodeId, Client>,
+    connections: &mut HashMap<NodeId, Connection>,
     node: NodeConfig,
-) -> Result<&mut Client, ClientError> {
+) -> Result<&mut Connection, ClientError> {
     match connections.entry(node.id) {
         Entry::Occupied(entry) => Ok(entry.into_mut()),
         Entry::Vacant(entry) => {
-            let client = Client::connect(node.address)?;
+            let connection = Connection::connect(node.address)?;
 
-            Ok(entry.insert(client))
+            Ok(entry.insert(connection))
         }
     }
 }
@@ -131,7 +103,7 @@ mod tests {
     fn accepts_empty_batch() {
         let mut client = ClusterClient::new(configuration());
 
-        assert!(client.execute_batch([]).is_empty());
+        assert!(client.execute_batch(&[]).is_empty());
         assert!(client.connections.is_empty());
     }
 
@@ -140,7 +112,7 @@ mod tests {
         let mut client = ClusterClient::new(configuration());
         let batch = Batch::new();
 
-        assert!(client.execute_batch(&batch).is_empty());
+        assert!(client.execute_batch(batch.operations()).is_empty());
         assert!(client.connections.is_empty());
     }
 }

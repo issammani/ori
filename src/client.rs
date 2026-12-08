@@ -1,15 +1,14 @@
-//! Client for communicating with an ori node.
+//! Client API for standalone and distributed deployments.
 
-use std::io::{self, BufReader, BufWriter, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::io;
+use std::net::ToSocketAddrs;
 use std::sync::Arc;
 
-use kata::decode;
-
-use crate::codec::{INITIAL_BUFFER_SIZE, encode};
-use crate::frame::{FrameError, read_frame, write_frame};
-use crate::protocol::{Reply, Request, WireError, WireOperation};
-use crate::{Operation, Response};
+use crate::cluster_client::ClusterClient;
+use crate::connection::Connection;
+use crate::frame::FrameError;
+use crate::protocol::{WireError, WireOperation};
+use crate::{ClusterConfig, Operation, Response};
 
 /// An error encountered while communicating with a node.
 #[derive(Debug)]
@@ -20,6 +19,9 @@ pub enum ClientError {
     Remote(WireError),
     UnexpectedResponse,
     Disconnected,
+
+    /// An operation that was not submitted following an earlier failure.
+    NotExecuted,
 
     /// A failure shared by operations in the same batch.
     Batch(Arc<ClientError>),
@@ -49,35 +51,44 @@ impl From<WireError> for ClientError {
     }
 }
 
-/// A persistent connection to an ori node.
+/// The underlying deployment used by a client.
+enum Backend {
+    Standalone(Connection),
+    Cluster(ClusterClient),
+}
+
+/// A client for a standalone ori server or a static cluster.
 ///
-/// Requests execute sequentially over the connection.
-/// Encoding and decoding buffers are reused between requests.
+/// Connections and encoding buffers are reused across requests.
+/// Cluster clients establish connections lazily and route
+/// operations directly to the owning nodes.
 pub struct Client {
-    reader: BufReader<TcpStream>,
-    writer: BufWriter<TcpStream>,
-    input: Vec<u8>,
-    output: Vec<u8>,
-    connected: bool,
+    backend: Backend,
 }
 
 impl Client {
-    /// Establishes a connection to an ori node.
+    /// Establishes a connection to a standalone server.
     pub fn connect(address: impl ToSocketAddrs) -> Result<Self, ClientError> {
-        let stream = TcpStream::connect(address)?;
-
-        stream.set_nodelay(true)?;
-
-        let reader = BufReader::new(stream.try_clone()?);
-        let writer = BufWriter::new(stream);
-
         Ok(Self {
-            reader,
-            writer,
-            input: Vec::new(),
-            output: vec![0; INITIAL_BUFFER_SIZE],
-            connected: true,
+            backend: Backend::Standalone(Connection::connect(address)?),
         })
+    }
+
+    /// Creates a client for a static cluster.
+    ///
+    /// Connections are established when operations are submitted.
+    pub fn cluster(config: ClusterConfig) -> Self {
+        Self {
+            backend: Backend::Cluster(ClusterClient::new(config)),
+        }
+    }
+
+    /// Returns the cluster configuration, if one is configured.
+    pub fn cluster_config(&self) -> Option<&ClusterConfig> {
+        match &self.backend {
+            Backend::Standalone(_) => None,
+            Backend::Cluster(client) => Some(client.cluster()),
+        }
     }
 
     /// Returns the value associated with a key.
@@ -116,137 +127,33 @@ impl Client {
         self.execute_wire(WireOperation::from(operation))
     }
 
-    /// Executes a batch of operations in a single request.
+    /// Executes a batch of storage operations.
     ///
     /// Responses preserve the order of the supplied operations.
-    /// Individual operation failures are returned separately
-    /// from connection or protocol failures.
+    /// Large batches are split into bounded wire requests.
+    /// Cluster batches execute concurrently across destination nodes.
+    ///
+    /// Batches are not atomic. A failed operation does not roll
+    /// back successful operations, and a connection failure may
+    /// leave the execution status of submitted operations unknown.
     pub fn execute_batch(
         &mut self,
         operations: impl AsRef<[Operation]>,
-    ) -> Result<Vec<Result<Response, WireError>>, ClientError> {
-        self.execute_wire_batch(
-            operations
-                .as_ref()
-                .iter()
-                .map(WireOperation::from)
-                .collect(),
-        )
-    }
+    ) -> Vec<Result<Response, ClientError>> {
+        let operations = operations.as_ref();
 
-    /// Executes a batch without copying its keys or values.
-    pub(crate) fn execute_wire_batch(
-        &mut self,
-        operations: Vec<WireOperation<'_>>,
-    ) -> Result<Vec<Result<Response, WireError>>, ClientError> {
-        let count = operations.len();
-
-        self.send_batch(operations)?;
-        self.receive_batch(count)
-    }
-
-    /// Sends a batch without waiting for its response.
-    ///
-    /// The caller must receive the corresponding reply before
-    /// submitting another request on this connection.
-    pub(crate) fn send_batch(
-        &mut self,
-        operations: Vec<WireOperation<'_>>,
-    ) -> Result<(), ClientError> {
-        self.send(&Request::Batch(operations))
-    }
-
-    /// Receives the response to a previously submitted batch.
-    pub(crate) fn receive_batch(
-        &mut self,
-        count: usize,
-    ) -> Result<Vec<Result<Response, WireError>>, ClientError> {
-        match self.receive()? {
-            Reply::Batch(responses) if responses.len() == count => Ok(responses
-                .into_iter()
-                .map(|response| response.into_owned())
-                .collect()),
-            _ => Err(ClientError::UnexpectedResponse),
+        match &mut self.backend {
+            Backend::Standalone(connection) => connection.execute_batch(operations),
+            Backend::Cluster(client) => client.execute_batch(operations),
         }
     }
 
-    /// Executes a borrowed operation without allocating its
-    /// key or value on the client side.
+    /// Dispatches a borrowed operation to the appropriate backend.
     fn execute_wire(&mut self, operation: WireOperation<'_>) -> Result<Response, ClientError> {
-        self.send(&Request::Single(operation))?;
-
-        match self.receive()? {
-            Reply::Single(response) => Ok(response.into_owned()?),
-            _ => Err(ClientError::UnexpectedResponse),
+        match &mut self.backend {
+            Backend::Standalone(connection) => connection.execute_wire(operation),
+            Backend::Cluster(client) => client.execute_wire(operation),
         }
-    }
-
-    /// Encodes and transmits a request.
-    ///
-    /// Encoding failures leave the connection intact because
-    /// no request data has been transmitted.
-    fn send(&mut self, request: &Request<'_>) -> Result<(), ClientError> {
-        if !self.connected {
-            return Err(ClientError::Disconnected);
-        }
-
-        let length = encode(request, &mut self.output)?;
-
-        if let Err(error) = self.transmit(length) {
-            self.disconnect();
-
-            return Err(error);
-        }
-
-        Ok(())
-    }
-
-    /// Receives and decodes a reply borrowing from the input buffer.
-    fn receive(&mut self) -> Result<Reply<'_>, ClientError> {
-        if !self.connected {
-            return Err(ClientError::Disconnected);
-        }
-
-        match read_frame(&mut self.reader, &mut self.input) {
-            Ok(true) => {}
-            Ok(false) => {
-                self.disconnect();
-
-                return Err(ClientError::Disconnected);
-            }
-            Err(error) => {
-                self.disconnect();
-
-                return Err(error.into());
-            }
-        }
-
-        match decode(&self.input) {
-            Ok(reply) => Ok(reply),
-            Err(error) => {
-                self.connected = false;
-
-                let _ = self.reader.get_ref().shutdown(Shutdown::Both);
-
-                Err(error.into())
-            }
-        }
-    }
-
-    /// Transfers a complete request frame.
-    fn transmit(&mut self, length: usize) -> Result<(), ClientError> {
-        write_frame(&mut self.writer, &self.output[..length])?;
-
-        self.writer.flush()?;
-
-        Ok(())
-    }
-
-    /// Closes a connection whose protocol state is no longer reliable.
-    fn disconnect(&mut self) {
-        self.connected = false;
-
-        let _ = self.reader.get_ref().shutdown(Shutdown::Both);
     }
 }
 
@@ -256,10 +163,11 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
-    use kata::Encode;
+    use kata::{Encode, decode};
 
     use crate::Batch;
-    use crate::protocol::WireResponse;
+    use crate::frame::{read_frame, write_frame};
+    use crate::protocol::{MAX_BATCH_LEN, Reply, Request, WireResponse};
 
     #[test]
     fn rejects_unexpected_response() {
@@ -305,7 +213,6 @@ mod tests {
         let mut client = Client::connect(address).unwrap();
 
         assert!(matches!(client.get(b"key"), Err(ClientError::Disconnected)));
-
         assert!(matches!(client.get(b"key"), Err(ClientError::Disconnected)));
 
         server.join().unwrap();
@@ -386,15 +293,115 @@ mod tests {
 
         let batch = Batch::new().put("hello", "world").get("hello");
 
-        let responses = client.execute_batch(&batch).unwrap();
+        let responses: Vec<_> = client
+            .execute_batch(&batch)
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
 
         assert_eq!(
             responses,
-            vec![
-                Ok(Response::Stored),
-                Ok(Response::Value(Some(b"world".to_vec()))),
-            ]
+            vec![Response::Stored, Response::Value(Some(b"world".to_vec())),]
         );
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn splits_large_batches() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut input = Vec::new();
+            let mut output = vec![0; 4096];
+
+            for expected in [MAX_BATCH_LEN, 1] {
+                assert!(read_frame(&mut stream, &mut input).unwrap());
+
+                let request: Request<'_> = decode(&input).unwrap();
+
+                let Request::Batch(operations) = request else {
+                    panic!("expected batch request");
+                };
+
+                assert_eq!(operations.len(), expected);
+
+                let reply = Reply::Batch((0..expected).map(|_| WireResponse::Missing).collect());
+
+                let length = reply.encode_into(&mut output).unwrap();
+
+                write_frame(&mut stream, &output[..length]).unwrap();
+            }
+        });
+
+        let mut client = Client::connect(address).unwrap();
+
+        let batch: Batch = (0..MAX_BATCH_LEN + 1)
+            .map(|_| Operation::get("key"))
+            .collect();
+
+        let responses = client.execute_batch(batch);
+
+        assert_eq!(responses.len(), MAX_BATCH_LEN + 1);
+
+        assert!(
+            responses
+                .into_iter()
+                .all(|response| matches!(response, Ok(Response::Value(None))))
+        );
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn preserves_partial_batch_results() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut input = Vec::new();
+            let mut output = vec![0; 4096];
+
+            assert!(read_frame(&mut stream, &mut input).unwrap());
+
+            let reply = Reply::Batch((0..MAX_BATCH_LEN).map(|_| WireResponse::Missing).collect());
+
+            let length = reply.encode_into(&mut output).unwrap();
+
+            write_frame(&mut stream, &output[..length]).unwrap();
+
+            assert!(read_frame(&mut stream, &mut input).unwrap());
+        });
+
+        let mut client = Client::connect(address).unwrap();
+
+        let batch: Batch = (0..MAX_BATCH_LEN * 2 + 1)
+            .map(|_| Operation::get("key"))
+            .collect();
+
+        let responses = client.execute_batch(batch);
+
+        assert_eq!(responses.len(), MAX_BATCH_LEN * 2 + 1);
+
+        assert!(
+            responses[..MAX_BATCH_LEN]
+                .iter()
+                .all(|response| matches!(response, Ok(Response::Value(None))))
+        );
+
+        assert!(
+            responses[MAX_BATCH_LEN..MAX_BATCH_LEN * 2]
+                .iter()
+                .all(|response| matches!(response, Err(ClientError::Batch(_))))
+        );
+
+        assert!(matches!(
+            responses.last(),
+            Some(Err(ClientError::NotExecuted))
+        ));
 
         server.join().unwrap();
     }

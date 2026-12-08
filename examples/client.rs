@@ -22,7 +22,7 @@ fn main() -> Result<(), ClientError> {
         .delete("name")
         .get("name");
 
-    let responses = client.execute_batch(batch)?;
+    let responses = client.execute_batch(batch);
 
     println!("Batch responses:");
 

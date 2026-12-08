@@ -8,7 +8,7 @@ use kata::{Encode, decode};
 
 use ori::frame::{read_frame, write_frame};
 use ori::protocol::{Reply, Request, WireOperation, WireResponse};
-use ori::{ClientError, ClusterClient, ClusterConfig, NodeConfig, Operation, Response};
+use ori::{Client, ClientError, ClusterConfig, NodeConfig, Operation, Response};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -27,7 +27,7 @@ fn routes_requests_directly_to_owning_nodes() {
         serve_gets(second, b"hello", b"second", 1);
     });
 
-    let mut client = ClusterClient::new(cluster);
+    let mut client = Client::cluster(cluster);
 
     assert_eq!(client.get(b"foobar").unwrap(), Some(b"first".to_vec()));
 
@@ -58,7 +58,7 @@ fn executes_distributed_batch_in_parallel() {
             serve_batch(second, b"hello", b"second", second_ready, first_wait);
         });
 
-        let mut client = ClusterClient::new(cluster);
+        let mut client = Client::cluster(cluster);
 
         let operations = vec![
             Operation::Get {
@@ -116,9 +116,9 @@ fn preserves_shared_batch_errors() {
         assert!(read_frame(&mut stream, &mut input).unwrap());
     });
 
-    let mut client = ClusterClient::new(cluster);
+    let mut client = Client::cluster(cluster);
 
-    let responses = client.execute_batch(&[
+    let responses = client.execute_batch([
         Operation::Get {
             key: b"first".to_vec(),
         },

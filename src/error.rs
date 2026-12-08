@@ -16,6 +16,7 @@ impl fmt::Display for ClientError {
             Self::Remote(error) => write!(f, "remote error: {error}"),
             Self::UnexpectedResponse => f.write_str("unexpected response from node"),
             Self::Disconnected => f.write_str("connection closed"),
+            Self::NotExecuted => f.write_str("operation was not submitted"),
             Self::Batch(error) => write!(f, "batch operation failed: {error}"),
         }
     }
