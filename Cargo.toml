@@ -6,6 +6,7 @@ description = "A minimal distributed key-value store."
 license = "MIT"
 
 [dependencies]
+kata = { git = "https://github.com/issammani/kata", tag = "v0.2.0", features = ["derive"] }
 
 [[bench]]
 name = "storage"

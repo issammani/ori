@@ -4,6 +4,7 @@
 
 mod hash;
 mod operation;
+pub mod protocol;
 mod shard;
 mod storage;
 mod worker;
