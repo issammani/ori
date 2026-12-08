@@ -64,7 +64,7 @@ fn benchmark_standalone(operations: &[Operation]) {
         }
     });
 
-    client.get(&key(0)).unwrap();
+    client.get(key(0)).unwrap();
 
     let start = Instant::now();
 

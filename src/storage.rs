@@ -28,23 +28,23 @@ impl Storage {
     ///
     /// Both the lookup key and the returned value are borrowed,
     /// avoiding allocations and copies during reads.
-    pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
-        self.entries.get(key).map(Vec::as_slice)
+    pub fn get(&self, key: impl AsRef<[u8]>) -> Option<&[u8]> {
+        self.entries.get(key.as_ref()).map(Vec::as_slice)
     }
 
     /// Inserts a key-value pair, returning the previous value
     /// if the key already exists.
     ///
-    /// Ownership is transferred to the store, allowing existing
-    /// allocations to be reused.
-    pub fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> Option<Vec<u8>> {
-        self.entries.insert(key, value)
+    /// Owned keys and values transfer their allocations to the
+    /// store. Borrowed inputs are copied into owned buffers.
+    pub fn put(&mut self, key: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) -> Option<Vec<u8>> {
+        self.entries.insert(key.into(), value.into())
     }
 
     /// Removes an entry and transfers ownership of its value
     /// back to the caller.
-    pub fn delete(&mut self, key: &[u8]) -> Option<Vec<u8>> {
-        self.entries.remove(key)
+    pub fn delete(&mut self, key: impl AsRef<[u8]>) -> Option<Vec<u8>> {
+        self.entries.remove(key.as_ref())
     }
 
     /// Returns the number of stored entries.
@@ -117,6 +117,39 @@ mod tests {
 
         storage.put(vec![0x00, 0xFF], vec![0xFF, 0x00]);
 
-        assert_eq!(storage.get(&[0x00, 0xFF]), Some([0xFF, 0x00].as_slice()));
+        assert_eq!(storage.get([0x00, 0xFF]), Some([0xFF, 0x00].as_slice()));
+    }
+
+    #[test]
+    fn accepts_string_keys_and_values() {
+        let mut storage = Storage::new();
+
+        storage.put("hello", "world");
+
+        assert_eq!(storage.get("hello"), Some(b"world".as_slice()));
+        assert_eq!(storage.delete("hello"), Some(b"world".to_vec()));
+    }
+
+    #[test]
+    fn accepts_mixed_input_types() {
+        let mut storage = Storage::new();
+
+        storage.put("binary", [0x00, 0xFF]);
+        storage.put(String::from("text"), b"value".as_slice());
+
+        assert_eq!(storage.get(b"binary"), Some([0x00, 0xFF].as_slice()));
+        assert_eq!(storage.get("text"), Some(b"value".as_slice()));
+    }
+
+    #[test]
+    fn reuses_owned_value_allocation() {
+        let mut storage = Storage::new();
+
+        let value = vec![1, 2, 3];
+        let pointer = value.as_ptr();
+
+        storage.put("key", value);
+
+        assert_eq!(storage.get("key").unwrap().as_ptr(), pointer);
     }
 }

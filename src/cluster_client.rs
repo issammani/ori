@@ -34,17 +34,27 @@ impl ClusterClient {
     }
 
     /// Returns the value associated with a key.
-    pub fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, ClientError> {
+    pub fn get(&mut self, key: impl AsRef<[u8]>) -> Result<Option<Vec<u8>>, ClientError> {
+        let key = key.as_ref();
+
         self.client_for(key)?.get(key)
     }
 
     /// Inserts or replaces the value associated with a key.
-    pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<(), ClientError> {
+    pub fn put(
+        &mut self,
+        key: impl AsRef<[u8]>,
+        value: impl AsRef<[u8]>,
+    ) -> Result<(), ClientError> {
+        let key = key.as_ref();
+
         self.client_for(key)?.put(key, value)
     }
 
     /// Removes a key, returning whether it existed.
-    pub fn delete(&mut self, key: &[u8]) -> Result<bool, ClientError> {
+    pub fn delete(&mut self, key: impl AsRef<[u8]>) -> Result<bool, ClientError> {
+        let key = key.as_ref();
+
         self.client_for(key)?.delete(key)
     }
 

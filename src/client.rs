@@ -81,24 +81,31 @@ impl Client {
     }
 
     /// Returns the value associated with a key.
-    pub fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, ClientError> {
-        match self.execute_wire(WireOperation::Get { key })? {
+    pub fn get(&mut self, key: impl AsRef<[u8]>) -> Result<Option<Vec<u8>>, ClientError> {
+        match self.execute_wire(WireOperation::Get { key: key.as_ref() })? {
             Response::Value(value) => Ok(value),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }
 
     /// Inserts or replaces the value associated with a key.
-    pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<(), ClientError> {
-        match self.execute_wire(WireOperation::Put { key, value })? {
+    pub fn put(
+        &mut self,
+        key: impl AsRef<[u8]>,
+        value: impl AsRef<[u8]>,
+    ) -> Result<(), ClientError> {
+        match self.execute_wire(WireOperation::Put {
+            key: key.as_ref(),
+            value: value.as_ref(),
+        })? {
             Response::Stored => Ok(()),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }
 
     /// Removes a key, returning whether it existed.
-    pub fn delete(&mut self, key: &[u8]) -> Result<bool, ClientError> {
-        match self.execute_wire(WireOperation::Delete { key })? {
+    pub fn delete(&mut self, key: impl AsRef<[u8]>) -> Result<bool, ClientError> {
+        match self.execute_wire(WireOperation::Delete { key: key.as_ref() })? {
             Response::Deleted(deleted) => Ok(deleted),
             _ => Err(ClientError::UnexpectedResponse),
         }
@@ -293,6 +300,42 @@ mod tests {
         assert!(matches!(client.get(b"key"), Err(ClientError::Disconnected)));
 
         assert!(matches!(client.get(b"key"), Err(ClientError::Disconnected)));
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn accepts_string_keys_and_binary_values() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut input = Vec::new();
+
+            assert!(read_frame(&mut stream, &mut input).unwrap());
+
+            let request: Request<'_> = decode(&input).unwrap();
+
+            assert_eq!(
+                request,
+                Request::Single(WireOperation::Put {
+                    key: b"binary",
+                    value: &[0x00, 0xFF],
+                })
+            );
+
+            let reply = Reply::Single(WireResponse::Stored);
+            let mut output = [0; 128];
+
+            let length = reply.encode_into(&mut output).unwrap();
+
+            write_frame(&mut stream, &output[..length]).unwrap();
+        });
+
+        let mut client = Client::connect(address).unwrap();
+
+        client.put("binary", [0x00, 0xFF]).unwrap();
 
         server.join().unwrap();
     }
